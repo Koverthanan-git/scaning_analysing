@@ -1,0 +1,63 @@
+# Default rule book. Per-archive files override any key (tables merge, lists replace).
+
+[classes]                    # format class -> extensions (lowercase, no dot)
+A = ["mp4","mov","mkv","avi","m4v","webm","pdf","pptx","key","exe","apk","msi","dmg","ipa","jar","stl","step","stp","glb","gltf","fbx","obj","wav","mp3","flac","epub"]
+B = ["xlsx","xls","csv","tsv","json","parquet","h5","hdf5","pt","pth","onnx","pkl","pickle","npy","npz","safetensors","ckpt","db","sqlite"]
+C = ["docx","doc","odt","rtf","txt","md","png","jpg","jpeg","gif","svg","webp","tiff","bmp","heic"]
+D = ["zip","rar","7z","tar","gz","tgz"]
+E = ["psd","ai","indd","blend","aep","prproj","fcpxml","drp","sketch","fig","xd","dwg","dxf","sldprt","sldasm","py","ipynb","java","js","ts","jsx","tsx","c","cpp","h","cs","go","rs","swift","kt","sln","unity","uproject","tex","r","sql","html","css"]
+F = ["tmp","temp","bak","log","cache","pyc","pyo","class","o","autosave","swp","lock"]
+
+[class_values]               # value of the "format" signal; class U (unknown extension) is left out on purpose
+A = 1.0
+B = 0.75
+C = 0.6
+D = 0.5
+E = 0.4
+F = 0.0
+
+[keywords]
+positive = ["final","output","outputs","export","exports","render","renders","release","deliverable","deliverables","result","results","build","dist","submission","submitted","report"]
+version = ["latest"]                         # v2, v3, rev2 ... are matched by pattern
+negative = ["draft","test","tests","old","backup","bak","copy","wip","untitled","temp","tmp","sample","scratch"]
+resource_dirs = ["raw","footage","assets","asset","input","inputs","source","sources","dataset","datasets","resources","reference","references","stock","plates","rushes","links"]
+junk_dirs = ["node_modules","__pycache__","cache","caches","tmp","temp","autosave","thumbnails","previews","trash"]
+junk_dir_contains = ["auto-save","autosave","auto save"]
+doc_exts = ["docx","doc","odt","rtf","txt","md"]
+doc_names = ["readme","notes","documentation"]
+
+[skip_dirs]                  # never scanned inside (huge, no catalog value)
+names = ["node_modules",".git",".svn","__pycache__",".venv","venv",".idea",".Trash"]
+
+[markers]                    # signs that a folder is a real project (feeds the "completeness" signal)
+files = ["*.prproj","*.aep","*.blend","*.sln","*.psd","*.indd","*.fcpxml","*.dwg","*.sldprt","*.ipynb","package.json","pyproject.toml","requirements.txt","setup.py","Makefile","*.uproject","*.unity"]
+dirs = [".git",".svn"]
+
+[weights.file]               # 0 switches a signal off
+keywords = 0.30
+format = 0.25
+completeness = 0.15
+uniqueness = 0.10
+recency = 0.10
+size = 0.10
+
+[weights.project]
+best_file = 0.6
+output_count = 0.2
+completeness = 0.2
+ai_importance = 0.0          # raise above 0 to let an AI description influence the score
+
+[bucket_factor]              # a file's score is multiplied by its bucket's factor (it is an "output importance" score)
+outputs = 1.0
+docs = 0.8
+resources = 0.5
+ignored = 0.0
+
+[thresholds]
+high = 75
+medium = 50
+coverage_high = 0.8
+coverage_medium = 0.5
+min_hash_size = 4096         # smaller files are not judged for duplicates
+output_score_min = 50        # a file at or above this counts as an output for "output_count"
+weak_dates_share = 0.9       # if this share of files has the same modified day, dates are weak evidence

@@ -1,0 +1,16 @@
+# Copy to ~/.catlog/archives.toml and edit. One [[archive]] block per archive (or per sub-tree
+# when a part of an archive uses a different folder depth).
+#
+# project_depth = how many folders below `root` the project folders sit.
+# Not sure? Run:  catlog probe /path/to/archive     (it suggests a depth)
+
+[[archive]]
+name = "Archive1"
+root = "/Volumes/Disk1/Archive1"
+project_depth = 5
+
+[[archive]]
+name = "Archive2-2019"
+root = "/Volumes/Disk2/Archive2/2019"
+project_depth = 6
+rules = "rules_archive2.toml"          # optional: only what differs from the default rule book
