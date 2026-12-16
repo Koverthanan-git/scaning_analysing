@@ -116,6 +116,39 @@ def test_treemaps_render_and_click(win, qapp, catalog):
     assert win.archive_map.item_at(rect.center())["key"] == item["key"]
 
 
+def test_center_preview_auto_loads_best_output_and_switches_on_click(win, catalog):
+    wedding = pid(catalog, "WeddingEdit")
+    select(win, wedding)
+    best_id = catalog.project(wedding)["breakdown"]["best_file_id"]
+    assert win.current_file_id == best_id
+    assert "final_v3.mp4" in win.preview.title_label.text()
+
+    notes_id = fid(catalog, "WeddingEdit", "README.txt")
+    win.on_project_map_click(notes_id)
+    assert win.current_file_id == notes_id
+    assert "README.txt" in win.preview.title_label.text()
+
+
+def test_preview_bucket_button_moves_and_rescores_in_place(win, catalog):
+    wedding = pid(catalog, "WeddingEdit")
+    select(win, wedding)
+    best_id = fid(catalog, "WeddingEdit", "Render/final_v3.mp4")
+    before = catalog.project(wedding)["score"]
+    win.preview.bucketMoveRequested.emit(best_id, "ignored")
+    assert catalog.project(wedding)["score"] < before
+    assert win.current_id == wedding and win.current_file_id == best_id
+
+
+def test_archive_map_click_loads_project_outside_batch(win, catalog):
+    win.band_box.setCurrentIndex(win.band_box.findData("high"))
+    win.size_spin.setValue(1)
+    win.load_batch()
+    outside = pid(catalog, "New folder (3)")
+    assert outside not in [r["id"] for r in win.rows]
+    win.on_archive_map_click(outside)
+    assert win.current_id == outside
+
+
 def test_score_color_hue_and_fade():
     green, red, grey = score_color(100, "verified"), score_color(0, "verified"), score_color(None)
     assert green.hue() > red.hue() and green.alpha() == 255 and grey.alpha() == 150

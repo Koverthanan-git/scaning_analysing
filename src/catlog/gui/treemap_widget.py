@@ -29,13 +29,20 @@ class TreemapWidget(QWidget):
         super().__init__(parent)
         self._items: list[dict[str, Any]] = []
         self._rects: list[tuple[QRectF, dict[str, Any]]] = []
-        self.setMinimumSize(240, 160)
+        self._hovered_key: Any = None
+        self._selected_key: Any = None
+        self.setMinimumSize(220, 160)
         self.setMouseTracking(True)
 
     def set_items(self, items: list[dict[str, Any]]) -> None:
         self._items = items
         self._relayout()
         self.update()
+
+    def set_selected_key(self, key: Any) -> None:
+        if self._selected_key != key:
+            self._selected_key = key
+            self.update()
 
     def rect_count(self) -> int:
         return len(self._rects)
@@ -60,25 +67,44 @@ class TreemapWidget(QWidget):
     def mousePressEvent(self, event) -> None:  # noqa: N802
         item = self.item_at(event.position())
         if item is not None:
+            self._selected_key = item["key"]
+            self.update()
             self.itemClicked.emit(item["key"])
 
     def mouseMoveEvent(self, event) -> None:   # noqa: N802
         item = self.item_at(event.position())
+        new_key = item["key"] if item is not None else None
+        if new_key != self._hovered_key:
+            self._hovered_key = new_key
+            self.update()
         if item is None:
+            self.setCursor(Qt.CursorShape.ArrowCursor)
             self.setToolTip("")
         else:
+            self.setCursor(Qt.CursorShape.PointingHandCursor)
             score = "unscored" if item["score"] is None else f"{item['score']:.1f}"
-            self.setToolTip(f"{item['label']}\nscore {score}, {item.get('confidence') or '-'} confidence, {item['status']}")
+            self.setToolTip(f"{item['label']}\nscore {score}, {item.get('confidence') or '-'} confidence, {item['status']}\nClick to inspect")
+
+    def leaveEvent(self, event) -> None:       # noqa: N802
+        if self._hovered_key is not None:
+            self._hovered_key = None
+            self.update()
+        self.setCursor(Qt.CursorShape.ArrowCursor)
+        super().leaveEvent(event)
 
     def paintEvent(self, event) -> None:       # noqa: N802
         p = QPainter(self)
         p.fillRect(self.rect(), self.palette().window())
         opt = QTextOption(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
-        opt.setWrapMode(QTextOption.WrapMode.NoWrap)
+        opt.setWrapMode(Qt.WrapMode.NoWrap)
         fm = p.fontMetrics()
         for rect, item in self._rects:
             p.fillRect(rect, score_color(item["score"], item.get("status", "unverified")))
-            pen = QPen(QColor(40, 40, 40))
+            is_active = item["key"] in (self._hovered_key, self._selected_key)
+            if is_active:
+                pen = QPen(QColor(255, 255, 255, 230), 2.0)
+            else:
+                pen = QPen(QColor(40, 40, 40))
             pen.setStyle(Qt.PenStyle.DashLine if item.get("confidence") == "low" else Qt.PenStyle.SolidLine)
             p.setPen(pen)
             p.drawRect(rect.adjusted(0.5, 0.5, -0.5, -0.5))

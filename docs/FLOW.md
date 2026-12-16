@@ -58,6 +58,45 @@ This document tracks the **Old (Baseline) Flow** before the 3-pane preview & nat
 
 ---
 
-## New Flow (Redesigned Workspace)
+## New Flow (Redesigned Workspace v0.2.0)
 
-_Pending implementation — will be documented here upon completion of the 3-pane preview & native-app launcher update._
+The core scanning, rules, scoring, lazy enrichment, ranking, status, and learning pipeline (`Stages 1–5, 7–9`) remains unchanged, while **Stage 6 (Review & File Verification)** is upgraded into a 3-pane studio workspace with safe in-app viewing, container extraction, and native application launching.
+
+### 1. 3-Pane GUI Workspace (`gui/main_window.py`, `gui/preview_widget.py`)
+
+```text
+Filter Bar (Archive, Batch size, Band, Order, Unverified only, Load batch)
+├── Left Pane: Review Queue (`QTableWidget`)
+│     Project path, Score, Confidence, Status, Size (resizable columns, status colors)
+├── Center Pane: Live File Preview & App Launcher (`FilePreviewWidget`)
+│     • Auto-loads `best_file_id` when a project is selected (or any clicked file)
+│     • File header + score signal breakdown + 1-click Bucket move buttons
+│     • Stacked inline viewer (media / image / PDF / text / CSV / container tree)
+│     • Launcher bar: `Open in <DetectedApp>`, `Quick Look` (macOS), `Show in Finder`
+└── Right Pane: File Buckets & Interactive Maps
+      • Stacked `Outputs`, `Resources`, `Docs`, `Ignored` `BucketList`s
+        (item counts, size metadata, pointing cursor, drag-target border highlight,
+         single-click center preview, double-click app open, right-click menu)
+      • Interactive `Project map` (`itemClicked` -> center preview, hover highlight)
+      • Interactive `Archive map` (selects batch row or loads project directly)
+Bottom Bar: Description + `Save description` + `Describe with AI` + `Reject (R)` + `Verify (V)` + Archive Progress
+```
+
+### 2. Tiered File Viewing, Safe Extraction & App Launch Flow (`preview.py`, `catalog.py`)
+
+All inspection flows run **read-only** through `Catalog` so original archive files are never modified, moved, or silently executed:
+
+1. **Tier 1 — Built-in Center Preview**
+   - **Images & SVG** (`.png`, `.jpg`, `.jpeg`, `.gif`, `.bmp`, `.webp`, `.tiff`, `.svg`): scaled inline preview (`ScaledImageLabel` / `QSvgWidget`).
+   - **Video & Audio** (`.mp4`, `.mov`, `.m4v`, `.mkv`, `.webm`, `.mp3`, `.wav`, `.flac`, `.m4a`): embedded player (`QMediaPlayer` + `QVideoWidget` when `PySide6.QtMultimedia` is active) with play/pause, scrubbing, and mute; automatically falls back to a temp thumbnail frame (`qlmanage -t` / `ffmpeg`) when headless or when a codec isn't supported.
+   - **PDF** (`.pdf`): embedded multi-page `QPdfView` when `PySide6.QtPdfWidgets` is present, else temp Quick Look page thumbnail.
+   - **Text / Code / Markdown / JSON / CSV / Notebooks**: Markdown rendering, syntax-safe monospace preview (64 KB sample cap), structured `.csv`/`.tsv` tables (up to 100 rows), and formatted `.ipynb` cell + output summaries.
+2. **Tier 2 — Safe Read-Only Container Inspection & Temp Extraction**
+   - **Archives** (`.zip`, `.tar`, `.tgz`, `.tar.gz`, `.tar.bz2`, `.tar.xz`, `.jar`, `.apk`, `.ipa`): displays the entry tree in the center pane; clicking an entry previews text/image bytes in memory, and `Extract & Open Entry` safely extracts only that entry (rejecting `..` path traversal) into a managed temporary directory (`tempfile.TemporaryDirectory`) cleaned up on window close.
+   - **Office & Premiere Project Files** (`.docx`, `.pptx`, `.xlsx`, `.prproj`): extracts embedded document thumbnails/XML text (`.docx`/`.pptx`/`.xlsx`) or gzipped XML sequence and media references (`.prproj`) in memory without launching external suites.
+   - **macOS Disk Images (`.dmg`)**: flagged as executable (`is_executable = True`); `Inspect DMG (Read-Only)` attaches read-only (`hdiutil attach -readonly -nobrowse -plist`) to a temporary mount point, lists top-level entries, and detaches immediately in a `finally` block.
+3. **Tier 3 — Installed Application Detection & Safe Launch**
+   - **OS Handler Detection** (`find_default_app`): queries macOS LaunchServices (`LSCopyDefaultApplicationURLForURL` via `ctypes`) or Linux `xdg-mime` to check whether a desktop app is registered for the file and labels the button dynamically (e.g. `Open in QuickTime Player` or `No app installed`).
+   - **Executable Safety Guard**: installers and binaries (`.dmg`, `.exe`, `.msi`, `.app`, `.pkg`, `.sh`, `.jar`, `.apk`, `.ipa`) are never launched automatically; `open_in_app` blocks them unless explicitly confirmed via a warning prompt and suggests `Show in Finder` or read-only inspection.
+   - **Quick Look & Reveal**: macOS `Quick Look` (`Space` / `qlmanage -p`) and `Show in Finder` / `Show in Folder` provide non-destructive inspection at any time.
+

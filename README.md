@@ -38,9 +38,9 @@ Other commands: `batch`, `progress`, `verify ID`, `reject ID`, `describe ID` (AI
 | 1 Scan | Walk each project folder, store metadata (no contents, no hashes) | `scanner.py` |
 | 2 Rules | Produce claims: keywords, format class, resource or junk folder, bucket | `rules.py`, `default_rules.toml` |
 | 3 Score | Pure math over six signals, unknown signals dropped, confidence from coverage | `scoring.py`, `scorer.py` |
-| 4 Fill gaps | Hash only files whose size collides; peek at content on demand; optional AI | `enrich.py`, `ai.py` |
+| 4 Fill gaps | Hash only files whose size collides; inspect content & preview metadata on demand; optional AI | `enrich.py`, `preview.py`, `ai.py` |
 | 5 Rank | Highest score first, unscored last; keep-newest-copy rule | `ranking.py` |
-| 6 Review | Dynamic batches, least certain first; drag files between buckets | `review.py`, `gui/` |
+| 6 Review | 3-pane workspace: review queue, center live preview/app launcher, drag-or-click buckets, maps | `review.py`, `gui/` |
 | 7 Status | unverified / verified / rejected, audit trail, progress per archive | `review.py` |
 | 8 Learn | Signals that agree with your decisions gain weight | `learning.py` |
 | 9 Catalog | One record per project in a fixed structure (SQLite) | `schema.sql`, `catalog.py` |
@@ -59,6 +59,8 @@ Project confidence is the lower of the project coverage band and the best file's
 Confidence says how much evidence there is, not whether the project matters. The review order therefore also
 puts scores close to a band edge (50 or 75) first.
 
+See [docs/FLOW.md](docs/FLOW.md) for the detailed comparison between the baseline v0.1.0 flow and the redesigned v0.2.0 3-pane preview & app-launcher flow.
+
 ## Folder structure
 
 ```
@@ -67,12 +69,12 @@ src/catlog/
   schema.sql             database schema (portable SQL)
   default_rules.toml     the rule book: formats, keywords, weights, thresholds
   models.py config.py db.py
-  scanner.py rules.py scoring.py scorer.py enrich.py ranking.py review.py learning.py ai.py
+  scanner.py rules.py scoring.py scorer.py enrich.py preview.py ranking.py review.py learning.py ai.py
   catalog.py             facade used by CLI and GUI
   layout.py              squarified treemap layout (no Qt)
-  gui/                   Qt window, treemap widget
+  gui/                   3-pane Qt review window, center file previewer, treemap widget
   cli.py demo.py
-tests/                   72 tests, including a synthetic archive pair
+tests/                   core, preview, and GUI tests, including a synthetic archive pair
 ```
 
 ## Database (SQLite, one file)

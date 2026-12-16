@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 from typing import Any, Callable
 
+from . import preview as preview_mod
 from . import review as review_mod
 from .ai import Provider, describe_project
 from .config import ArchiveConfig
@@ -87,6 +89,49 @@ class Catalog:
 
     def inspect_file(self, file_id: int) -> dict[str, Any]:
         return peek(self.db.file_abs_path(file_id))
+
+    def file_record(self, file_id: int) -> dict[str, Any]:
+        row = self.db.one("SELECT * FROM files WHERE id = ?", (file_id,))
+        if row is None:
+            raise KeyError(f"unknown file id {file_id}")
+        d = dict(row)
+        d["bucket"] = effective_bucket(d)
+        d["breakdown"] = json.loads(d["breakdown"]) if d["breakdown"] else None
+        d["abs_path"] = str(self.db.file_abs_path(file_id))
+        return d
+
+    def preview_file(self, file_id: int) -> dict[str, Any]:
+        info = preview_mod.inspect_file_preview(self.db.file_abs_path(file_id))
+        rec = self.file_record(file_id)
+        info["file"] = rec
+        app = preview_mod.find_default_app(Path(rec["abs_path"]))
+        info["default_app"] = {"name": app.name, "path": app.path} if app else None
+        return info
+
+    def preview_archive_member(self, file_id: int, member_name: str) -> dict[str, Any]:
+        return preview_mod.read_archive_member(self.db.file_abs_path(file_id), member_name)
+
+    def extract_archive_member(self, file_id: int, member_name: str, dest_dir: Path) -> Path:
+        return preview_mod.extract_archive_member(self.db.file_abs_path(file_id), member_name, dest_dir)
+
+    def inspect_dmg(self, file_id: int) -> dict[str, Any]:
+        return preview_mod.inspect_dmg_contents(self.db.file_abs_path(file_id))
+
+    def file_thumbnail(self, file_id: int, out_dir: Path) -> Path | None:
+        return preview_mod.generate_thumbnail(self.db.file_abs_path(file_id), out_dir)
+
+    def default_app_for_path(self, path: str | Path) -> dict[str, str | None] | None:
+        app = preview_mod.find_default_app(Path(path))
+        return {"name": app.name, "path": app.path} if app else None
+
+    def open_path_in_app(self, path: str | Path, allow_executable: bool = False) -> tuple[bool, str]:
+        return preview_mod.open_in_app(Path(path), allow_executable=allow_executable)
+
+    def quick_look_path(self, path: str | Path) -> tuple[bool, str]:
+        return preview_mod.quick_look(Path(path))
+
+    def reveal_path(self, path: str | Path) -> tuple[bool, str]:
+        return preview_mod.reveal_in_folder(Path(path))
 
     # -- views -----------------------------------------------------------
     def project(self, project_id: int) -> dict[str, Any]:
