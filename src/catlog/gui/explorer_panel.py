@@ -248,10 +248,18 @@ class ExplorerPanel(QWidget):
 
     # -- project loading -------------------------------------------------
     def load_project(self, project_id: int) -> None:
+        switching = self.project_id != project_id
         self.project_id = project_id
         proj = self.catalog.project(project_id)
         self._project_name = proj["name"]
         self._selected_file_id = None
+        if switching:
+            self.search_edit.blockSignals(True)
+            self.search_edit.clear()
+            self.search_edit.blockSignals(False)
+            self.cls_box.blockSignals(True)
+            self.cls_box.setCurrentIndex(0)
+            self.cls_box.blockSignals(False)
         self._all_files = self.catalog.get_project_files_sorted(project_id, "ascending")
         self._files_by_id = {f["id"]: f for f in self._all_files}
 
@@ -336,6 +344,7 @@ class ExplorerPanel(QWidget):
         expanded = self._expanded_by_project.get(self.project_id, {""})
         self._populate_dir_node(root_item, "", force_expand=filter_active, expanded_set=expanded)
         root_item.setExpanded(True)
+        root_item.setIcon(0, folder_icon(True))
         self.tree.blockSignals(False)
 
         if self._selected_file_id in self._files_by_id and not filter_active:
@@ -533,9 +542,12 @@ class ExplorerPanel(QWidget):
         if f is not None:
             f["classification"] = classification
             f["review_status"] = review_status
-        f_item = self._file_items.get(file_id)
-        if f_item is not None and f is not None:
-            self._style_file_item(f_item, f)
+        if self.cls_box.currentData() is not None:
+            self._rebuild_tree()
+        else:
+            f_item = self._file_items.get(file_id)
+            if f_item is not None and f is not None:
+                self._style_file_item(f_item, f)
         if self._selected_file_id == file_id:
             self.metadata_panel.show_metadata(self.catalog.file_full_metadata(file_id))
         elif self.project_id is not None and self.tree.selectedItems():

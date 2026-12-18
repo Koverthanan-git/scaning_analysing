@@ -53,8 +53,11 @@ CREATE TABLE IF NOT EXISTS files (
   confidence  TEXT,
   breakdown   TEXT,
   classification TEXT NOT NULL DEFAULT 'unverified',  -- important|unimportant|unverified
-  review_status  TEXT NOT NULL DEFAULT 'not_viewed',   -- not_viewed|currently_viewing|viewed
-  last_updated   TEXT,                               -- ISO timestamp of last classification/review change
+  classified_by_user INTEGER NOT NULL DEFAULT 0,      -- 1 once explicitly classified by user
+  review_status  TEXT NOT NULL DEFAULT 'not_viewed',  -- not_viewed|currently_viewing|viewed
+  proposed_rel_path TEXT,                             -- NULL = auto path, else explicit relative destination
+  dest_overridden INTEGER NOT NULL DEFAULT 0,         -- 1 when manually customized in proposed structure
+  last_updated   TEXT,                                -- ISO timestamp of last classification/review change
   UNIQUE (project_id, rel_path)
 );
 CREATE INDEX IF NOT EXISTS idx_files_project ON files(project_id);
@@ -76,13 +79,24 @@ CREATE TABLE IF NOT EXISTS signal_stats (   -- learning: how often each signal a
 );
 
 CREATE TABLE IF NOT EXISTS review_sessions (   -- persistent review session per project
-  id           INTEGER PRIMARY KEY,
-  project_id   INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
-  root_path    TEXT NOT NULL,
-  sort_order   TEXT NOT NULL DEFAULT 'ascending',
+  id               INTEGER PRIMARY KEY,
+  project_id       INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  root_path        TEXT NOT NULL,
+  destination_root TEXT,                         -- optional saved output folder for reorganization
+  sort_order       TEXT NOT NULL DEFAULT 'ascending',
   current_position INTEGER NOT NULL DEFAULT 0,
-  created_at   TEXT NOT NULL,
-  updated_at   TEXT NOT NULL,
+  created_at       TEXT NOT NULL,
+  updated_at       TEXT NOT NULL,
   UNIQUE (project_id)
 );
+
+CREATE TABLE IF NOT EXISTS proposed_folders (  -- virtual proposed folders (not created on disk until Apply)
+  id         INTEGER PRIMARY KEY,
+  project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  rel_path   TEXT NOT NULL,
+  origin_rel TEXT,                             -- original directory rel_path if renamed/moved, else NULL
+  created_at TEXT NOT NULL,
+  UNIQUE (project_id, rel_path)
+);
+CREATE INDEX IF NOT EXISTS idx_proposed_folders_project ON proposed_folders(project_id);
 

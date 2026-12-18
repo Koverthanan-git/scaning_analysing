@@ -37,18 +37,34 @@ class Database:
         return {r["name"] for r in rows}
 
     def _migrate(self) -> None:
-        """Add new columns to existing tables for databases created before the classification/review upgrade."""
+        """Add new columns to existing tables for databases created before schema upgrades."""
         file_cols = self._table_columns("files")
         if "classification" not in file_cols:
             self.execute(
                 "ALTER TABLE files ADD COLUMN classification TEXT NOT NULL DEFAULT 'unverified'"
             )
+        if "classified_by_user" not in file_cols:
+            self.execute(
+                "ALTER TABLE files ADD COLUMN classified_by_user INTEGER NOT NULL DEFAULT 0"
+            )
+            self.execute(
+                "UPDATE files SET classified_by_user = 1 WHERE classification IN ('important', 'unimportant')"
+            )
         if "review_status" not in file_cols:
             self.execute(
                 "ALTER TABLE files ADD COLUMN review_status TEXT NOT NULL DEFAULT 'not_viewed'"
             )
+        if "proposed_rel_path" not in file_cols:
+            self.execute("ALTER TABLE files ADD COLUMN proposed_rel_path TEXT")
+        if "dest_overridden" not in file_cols:
+            self.execute(
+                "ALTER TABLE files ADD COLUMN dest_overridden INTEGER NOT NULL DEFAULT 0"
+            )
         if "last_updated" not in file_cols:
             self.execute("ALTER TABLE files ADD COLUMN last_updated TEXT")
+        sess_cols = self._table_columns("review_sessions")
+        if "destination_root" not in sess_cols:
+            self.execute("ALTER TABLE review_sessions ADD COLUMN destination_root TEXT")
         self.execute("CREATE INDEX IF NOT EXISTS idx_files_classification ON files(classification)")
         self.execute("CREATE INDEX IF NOT EXISTS idx_files_review_status ON files(review_status)")
 

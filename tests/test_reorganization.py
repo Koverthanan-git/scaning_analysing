@@ -173,3 +173,49 @@ class TestReorganizationPlan:
         for bad in ("", ".", "..", "a/b", "a\\b"):
             with pytest.raises(ValueError):
                 create_destination_folder(tmp_path, bad)
+
+    def test_proposed_structure_initial_classification_override_and_undo(self, catalog, tmp_path):
+        wedding = catalog.db.one("SELECT id FROM projects WHERE name='WeddingEdit'")["id"]
+        final_id = catalog.db.one(
+            "SELECT id FROM files WHERE project_id=? AND rel_path='Render/final_v3.mp4'", (wedding,)
+        )["id"]
+        clip_id = catalog.db.one(
+            "SELECT id FROM files WHERE project_id=? AND rel_path='Footage/clip001.mov'", (wedding,)
+        )["id"]
+
+        # Initial structure keeps original folder hierarchy
+        init_struct = catalog.get_proposed_structure(wedding)
+        assert "Render" in init_struct["folders"] and "Important" not in init_struct["folders"]
+
+        # Explicit classifications map to Important / Unimportant / Unverified
+        catalog.set_file_classification(final_id, "important")
+        assert catalog.get_file_classification(final_id)["proposed_path"] == "Important/final_v3.mp4"
+        catalog.set_file_classification(final_id, "unimportant")
+        assert catalog.get_file_classification(final_id)["proposed_path"] == "Unimportant/final_v3.mp4"
+        catalog.set_file_classification(final_id, "unverified")
+        assert catalog.get_file_classification(final_id)["proposed_path"] == "Unverified/final_v3.mp4"
+
+        # Manual override + move directory + snapshot undo
+        snap = catalog.snapshot_proposed_state(wedding)
+        catalog.create_proposed_folder(wedding, "", "Core")
+        catalog.move_proposed_file(wedding, final_id, "Core")
+        assert catalog.get_file_classification(final_id)["proposed_path"] == "Core/final_v3.mp4"
+
+        # Changing classification without reset_override does not silently clobber manual path
+        catalog.set_file_classification(final_id, "important")
+        cls = catalog.get_file_classification(final_id)
+        assert cls["classification"] == "important" and cls["proposed_path"] == "Core/final_v3.mp4"
+
+        # Moving entire original directory preserves classification & updates nested files
+        catalog.move_proposed_directory(wedding, "Footage", "Core")
+        assert catalog.get_file_classification(clip_id)["proposed_path"] == "Core/Footage/clip001.mov"
+
+        # Preview includes renamed/moved folders and created folders
+        plan = generate_plan(catalog, wedding, tmp_path / "out", dry_run=True)
+        txt = plan.preview_text()
+        assert "Core/final_v3.mp4" in txt and "Core/Footage/clip001.mov" in txt
+
+        # Snapshot restore reverses proposed changes cleanly
+        catalog.restore_proposed_state(wedding, snap)
+        assert catalog.get_file_classification(final_id)["proposed_path"] == "Unverified/final_v3.mp4"
+        assert catalog.get_file_classification(clip_id)["proposed_path"] == "Footage/clip001.mov"

@@ -1,7 +1,6 @@
-"""Right panel: Destination project folder hierarchy, Create New Folder, and non-destructive organization preview/apply."""
+"""Right panel: Editable proposed project structure (virtual until confirmed) + plan preview & apply."""
 from __future__ import annotations
 
-import os
 from pathlib import Path
 from typing import Any
 
@@ -9,28 +8,64 @@ from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QColor, QFont
 from PySide6.QtWidgets import (
     QAbstractItemView, QDialog, QDialogButtonBox, QFileDialog, QFrame, QHBoxLayout,
-    QInputDialog, QLabel, QMessageBox, QPlainTextEdit, QPushButton, QTreeWidget,
+    QInputDialog, QLabel, QMenu, QMessageBox, QPlainTextEdit, QPushButton, QTreeWidget,
     QTreeWidgetItem, QVBoxLayout, QWidget,
 )
 
 from ..catalog import Catalog
-from ..reorganization import ReorganizationPlan, apply_plan, create_destination_folder, generate_plan
+from ..reorganization import ReorganizationPlan, apply_plan, generate_plan
 from .icons import browse_folder_icon, file_icon, folder_icon, folder_plus_icon
 
-NODE_KIND_ROLE = Qt.ItemDataRole.UserRole
-NODE_PATH_ROLE = Qt.ItemDataRole.UserRole + 1
-NODE_LOADED_ROLE = Qt.ItemDataRole.UserRole + 2
-NODE_FILE_ID_ROLE = Qt.ItemDataRole.UserRole + 3
+NODE_KIND_ROLE = Qt.ItemDataRole.UserRole          # "dir" | "file"
+NODE_REL_ROLE = Qt.ItemDataRole.UserRole + 1       # rel folder path ("" for root) or file proposed_path
+NODE_FILE_ID_ROLE = Qt.ItemDataRole.UserRole + 2   # int file_id for files
 
-CLS_FOLDER_ACCENTS = {
-    "Important": "#22c55e",
-    "Unimportant": "#f87171",
-    "Unverified": "#9ca3af",
-}
+
+class ProposedTreeWidget(QTreeWidget):
+    """Editable proposed tree supporting drag-and-drop relocation onto folders."""
+
+    itemDropped = Signal(str, object, str)  # (kind: "file"|"dir", file_id_or_rel, target_folder_rel)
+
+    def __init__(self, parent: QWidget | None = None):
+        super().__init__(parent)
+        self.setHeaderHidden(True)
+        self.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.setIndentation(16)
+        self.setAnimated(True)
+        self.setDragEnabled(True)
+        self.setAcceptDrops(True)
+        self.setDropIndicatorShown(True)
+        self.setDragDropMode(QAbstractItemView.DragDropMode.InternalMove)
+        self.setDefaultDropAction(Qt.DropAction.MoveAction)
+        self.viewport().setCursor(Qt.CursorShape.PointingHandCursor)
+
+    def dropEvent(self, event) -> None:          # noqa: N802
+        dragged = self.currentItem()
+        if dragged is None:
+            event.ignore()
+            return
+        kind = dragged.data(0, NODE_KIND_ROLE)
+        if kind not in ("file", "dir"):
+            event.ignore()
+            return
+
+        target_item = self.itemAt(event.position().toPoint())
+        if target_item is None:
+            target_rel = ""
+        elif target_item.data(0, NODE_KIND_ROLE) == "dir":
+            target_rel = str(target_item.data(0, NODE_REL_ROLE) or "")
+        else:
+            parent = target_item.parent()
+            target_rel = str(parent.data(0, NODE_REL_ROLE) or "") if parent is not None else ""
+
+        payload = dragged.data(0, NODE_FILE_ID_ROLE) if kind == "file" else dragged.data(0, NODE_REL_ROLE)
+        event.ignore()
+        if payload is not None:
+            self.itemDropped.emit(kind, payload, target_rel)
 
 
 class DestinationPanel(QWidget):
-    """Shows the destination project folder tree, proposed classification folders, and organize actions."""
+    """Right-side editable proposed project hierarchy and organization preview/apply workspace."""
 
     destinationChanged = Signal(str)
     fileSelected = Signal(int)
@@ -41,10 +76,14 @@ class DestinationPanel(QWidget):
         self.catalog = catalog
         self.project_id: int | None = None
         self._selected_file_id: int | None = None
-        self._dest_root: Path | None = None          # root shown in tree
-        self._active_dest: Path | None = None        # target folder where Important/Unimportant/Unverified sit
+        self._selected_folder_rel: str = ""
+        self._dest_root: Path | None = None
+        self._struct: dict[str, Any] | None = None
         self._plan: ReorganizationPlan | None = None
-        self._expanded_paths: set[str] = set()
+        self._expanded_by_project: dict[int, set[str]] = {}
+        self._undo_by_project: dict[int, list[dict[str, Any]]] = {}
+        self._dir_items: dict[str, QTreeWidgetItem] = {}
+        self._file_items: dict[int, QTreeWidgetItem] = {}
         self._build_ui()
 
     def _build_ui(self) -> None:
@@ -52,22 +91,22 @@ class DestinationPanel(QWidget):
         root.setContentsMargins(4, 4, 4, 4)
         root.setSpacing(6)
 
-        # Header with Choose Destination + Create New Folder (folder-plus icon)
+        # Header row: title + Output root picker + Create New Folder (folder-plus icon)
         hdr = QHBoxLayout()
         hdr.setSpacing(6)
-        title = QLabel("<b>DESTINATION STRUCTURE</b>")
+        title = QLabel("<b>PROPOSED STRUCTURE</b>")
         title.setStyleSheet("font-size: 11px; letter-spacing: 0.6px; color: #9ca3af;")
 
-        self.choose_btn = QPushButton("Choose Folder")
+        self.choose_btn = QPushButton("Output Folder")
         self.choose_btn.setIcon(browse_folder_icon())
         self.choose_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.choose_btn.setToolTip("Select an existing destination root or project folder")
+        self.choose_btn.setToolTip("Select the target folder where files will be copied when applied")
         self.choose_btn.clicked.connect(self.choose_destination_dialog)
 
         self.new_folder_btn = QPushButton("New Folder")
         self.new_folder_btn.setIcon(folder_plus_icon())
         self.new_folder_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.new_folder_btn.setToolTip("Create a new folder inside the selected destination")
+        self.new_folder_btn.setToolTip("Create a proposed folder inside the selected folder")
         self.new_folder_btn.clicked.connect(self.create_new_folder_dialog)
 
         hdr.addWidget(title)
@@ -76,35 +115,49 @@ class DestinationPanel(QWidget):
         hdr.addWidget(self.new_folder_btn)
         root.addLayout(hdr)
 
-        # Selected destination card
+        # Edit toolbar: Rename folder, Move file/dir, Undo
+        edit_row = QHBoxLayout()
+        edit_row.setSpacing(4)
+        self.rename_btn = QPushButton("Rename Folder")
+        self.move_btn = QPushButton("Move To...")
+        self.undo_btn = QPushButton("Undo")
+        for b in (self.rename_btn, self.move_btn, self.undo_btn):
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            b.setEnabled(False)
+            edit_row.addWidget(b)
+        self.rename_btn.clicked.connect(self.rename_selected_folder_dialog)
+        self.move_btn.clicked.connect(self.move_selected_dialog)
+        self.undo_btn.clicked.connect(self.undo_last_change)
+        edit_row.addStretch(1)
+        root.addLayout(edit_row)
+
+        # Active target folder card (displays target destination + selected folder path)
         dest_card = QFrame()
         dest_card.setFrameShape(QFrame.Shape.StyledPanel)
         dc_lay = QVBoxLayout(dest_card)
         dc_lay.setContentsMargins(8, 6, 8, 6)
         dc_lay.setSpacing(2)
-        self.dest_label = QLabel("No destination selected — showing proposed structure preview.")
+        self.dest_label = QLabel("<b>Output Root:</b> <i>Not set (previewing proposed layout)</i>")
         self.dest_label.setWordWrap(True)
         self.dest_label.setStyleSheet("font-size: 12px;")
-        self.dest_hint = QLabel("Click an existing folder below (or create one) to set it as the organization target.")
+        self.dest_hint = QLabel("Drag files or folders to reorganize, or use New Folder / Rename / Move To.")
         self.dest_hint.setWordWrap(True)
         self.dest_hint.setStyleSheet("color: #9ca3af; font-size: 11px;")
         dc_lay.addWidget(self.dest_label)
         dc_lay.addWidget(self.dest_hint)
         root.addWidget(dest_card)
 
-        # Destination tree (existing folders + proposed classification mapping)
-        self.tree = QTreeWidget()
-        self.tree.setHeaderHidden(True)
-        self.tree.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
-        self.tree.setIndentation(16)
-        self.tree.setAnimated(True)
-        self.tree.viewport().setCursor(Qt.CursorShape.PointingHandCursor)
+        # Editable Proposed Structure Tree
+        self.tree = ProposedTreeWidget(self)
         self.tree.itemExpanded.connect(self._on_item_expanded)
         self.tree.itemCollapsed.connect(self._on_item_collapsed)
         self.tree.itemClicked.connect(self._on_item_clicked)
+        self.tree.itemDropped.connect(self._on_item_dropped)
+        self.tree.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.tree.customContextMenuRequested.connect(self._show_context_menu)
         root.addWidget(self.tree, 1)
 
-        # Plan summary + Preview / Apply confirmation bar
+        # Summary + Preview / Apply bar
         self.summary_label = QLabel("")
         self.summary_label.setWordWrap(True)
         self.summary_label.setStyleSheet("color: #9ca3af; font-size: 11px;")
@@ -117,7 +170,7 @@ class DestinationPanel(QWidget):
         self.preview_plan_btn.setEnabled(False)
         self.preview_plan_btn.clicked.connect(self.show_plan_preview_dialog)
 
-        self.apply_btn = QPushButton("Organize (Copy Files)")
+        self.apply_btn = QPushButton("Apply Organization")
         self.apply_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.apply_btn.setEnabled(False)
         self.apply_btn.setStyleSheet(
@@ -131,12 +184,21 @@ class DestinationPanel(QWidget):
         btn_row.addStretch(1)
         btn_row.addWidget(self.apply_btn)
         root.addLayout(btn_row)
-        self.setMinimumWidth(290)
+        self.setMinimumWidth(300)
 
     # -- public API ------------------------------------------------------
     def set_project(self, project_id: int | None, selected_file_id: int | None = None) -> None:
+        switching = self.project_id != project_id
         self.project_id = project_id
         self._selected_file_id = selected_file_id
+        if switching:
+            self._selected_folder_rel = ""
+            if project_id is not None:
+                saved_dest = self.catalog.get_destination_root(project_id)
+                self._dest_root = Path(saved_dest) if saved_dest else None
+                self._expanded_by_project.setdefault(project_id, {""})
+            else:
+                self._dest_root = None
         self.refresh_view()
 
     def set_selected_file(self, file_id: int | None) -> None:
@@ -147,274 +209,390 @@ class DestinationPanel(QWidget):
         p = Path(folder).expanduser().resolve()
         if not p.is_dir():
             raise FileNotFoundError(f"Destination folder does not exist: {p}")
-        if as_root or self._dest_root is None:
-            self._dest_root = p
-        self._active_dest = p
-        self._expanded_paths.add(str(p))
+        self._dest_root = p
+        if self.project_id is not None:
+            self.catalog.set_destination_root(self.project_id, str(p))
         self.destinationChanged.emit(str(p))
         self.refresh_view()
 
     def active_destination(self) -> Path | None:
-        return self._active_dest
+        return self._dest_root
+
+    def _push_undo(self) -> None:
+        if self.project_id is None:
+            return
+        stack = self._undo_by_project.setdefault(self.project_id, [])
+        stack.append(self.catalog.snapshot_proposed_state(self.project_id))
+        if len(stack) > 40:
+            stack.pop(0)
+
+    def can_undo(self) -> bool:
+        return self.project_id is not None and bool(self._undo_by_project.get(self.project_id))
+
+    def undo_last_change(self) -> bool:
+        if not self.can_undo():
+            return False
+        assert self.project_id is not None
+        snap = self._undo_by_project[self.project_id].pop()
+        self.catalog.restore_proposed_state(self.project_id, snap)
+        self.refresh_view()
+        self.statusMessage.emit("Reverted last proposed structure change.")
+        return True
 
     def refresh_view(self) -> None:
         self.tree.blockSignals(True)
         self.tree.clear()
+        self._dir_items.clear()
+        self._file_items.clear()
 
-        if self._active_dest is not None:
-            self.dest_label.setText(f"<b>Active Destination:</b> {self._active_dest}")
+        if self._dest_root is not None:
+            self.dest_label.setText(f"<b>Output Root:</b> {self._dest_root}")
         else:
-            self.dest_label.setText("<b>Active Destination:</b> <i>Not set (choose or create a folder)</i>")
+            self.dest_label.setText("<b>Output Root:</b> <i>Not chosen yet (previewing relative structure)</i>")
 
-        self._plan = None
-        if self.project_id is not None:
-            target = self._active_dest or Path("(Selected Destination)")
-            self._plan = generate_plan(self.catalog, self.project_id, target, dry_run=True)
+        if self.project_id is None:
+            self._struct = None
+            self._plan = None
+            self.tree.blockSignals(False)
+            self._update_controls()
+            return
 
-        if self._dest_root is not None and self._dest_root.is_dir():
-            root_item = self._make_disk_dir_item(self._dest_root, is_root=True)
-            self.tree.addTopLevelItem(root_item)
-            self._populate_disk_dir(root_item, self._dest_root)
-            root_item.setExpanded(True)
-        elif self._plan is not None:
-            # Show virtual proposed structure even before a disk folder is selected
-            v_root = QTreeWidgetItem([f"{self._plan.project_name} (Proposed Output)"])
-            v_root.setIcon(0, folder_icon(True, "#60a5fa"))
-            v_root.setData(0, NODE_KIND_ROLE, "virtual_root")
-            self.tree.addTopLevelItem(v_root)
-            self._attach_proposed_subfolders(v_root, self._plan)
-            v_root.setExpanded(True)
+        self._struct = self.catalog.get_proposed_structure(self.project_id)
+        preview_target = self._dest_root or Path(f"({self._struct['project_name']}_organized)")
+        self._plan = generate_plan(self.catalog, self.project_id, preview_target, dry_run=True)
+
+        expanded = self._expanded_by_project.setdefault(self.project_id, {""})
+        root_item = QTreeWidgetItem([f"{self._struct['project_name']}/"])
+        root_item.setData(0, NODE_KIND_ROLE, "dir")
+        root_item.setData(0, NODE_REL_ROLE, "")
+        root_item.setIcon(0, folder_icon(True, "#60a5fa"))
+        self.tree.addTopLevelItem(root_item)
+        self._dir_items[""] = root_item
+
+        # Build directory tree nodes
+        created_set = set(self._struct["created_folders"])
+        renamed_map = {new: orig for orig, new in self._struct["renamed_folders"]}
+        for folder_rel in self._struct["folders"]:
+            parts = folder_rel.split("/")
+            parent_rel = "/".join(parts[:-1])
+            parent_item = self._dir_items.get(parent_rel, root_item)
+            name = parts[-1]
+            suffix = ""
+            color_hex = "#60a5fa"
+            if folder_rel in renamed_map:
+                suffix = f"  [renamed from {renamed_map[folder_rel]}]"
+                color_hex = "#fbbf24"
+            elif folder_rel in created_set:
+                suffix = "  [new]"
+                color_hex = "#22c55e"
+            item = QTreeWidgetItem([f"{name}{suffix}"])
+            item.setData(0, NODE_KIND_ROLE, "dir")
+            item.setData(0, NODE_REL_ROLE, folder_rel)
+            is_open = folder_rel in expanded
+            item.setIcon(0, folder_icon(is_open, color_hex))
+            item.setToolTip(0, f"Proposed folder: {folder_rel}")
+            parent_item.addChild(item)
+            self._dir_items[folder_rel] = item
+
+        # Attach files under their proposed folders
+        for f in self._struct["files"]:
+            parent_item = self._dir_items.get(f["proposed_dir"], root_item)
+            tag = ""
+            if f["conflict"]:
+                tag = "  [conflict]"
+            elif f["dest_overridden"]:
+                tag = "  [custom]"
+            item = QTreeWidgetItem([f"{f['proposed_name']}{tag}"])
+            item.setData(0, NODE_KIND_ROLE, "file")
+            item.setData(0, NODE_REL_ROLE, f["proposed_path"])
+            item.setData(0, NODE_FILE_ID_ROLE, f["id"])
+            item.setIcon(0, file_icon(f.get("ext", "")))
+            item.setToolTip(0, f"Original: {f['rel_path']}\nProposed: {f['proposed_path']}")
+            if self._selected_file_id == f["id"]:
+                font = QFont()
+                font.setBold(True)
+                item.setFont(0, font)
+                item.setForeground(0, QColor("#fbbf24"))
+            elif f["conflict"]:
+                item.setForeground(0, QColor("#f59e0b"))
+            elif f["dest_overridden"]:
+                item.setForeground(0, QColor("#93c5fd"))
+            parent_item.addChild(item)
+            self._file_items[f["id"]] = item
+
+        # Restore expanded folders & auto-expand folders containing the active selected file
+        root_item.setExpanded(True)
+        for folder_rel, d_item in self._dir_items.items():
+            if folder_rel and folder_rel in expanded:
+                d_item.setExpanded(True)
+
+        if self._selected_file_id in self._file_items:
+            fi = self._file_items[self._selected_file_id]
+            anc = fi.parent()
+            while anc is not None:
+                anc.setExpanded(True)
+                if anc.data(0, NODE_KIND_ROLE) == "dir":
+                    rel = anc.data(0, NODE_REL_ROLE)
+                    if rel is not None:
+                        expanded.add(str(rel))
+                anc = anc.parent()
+            fi.setSelected(True)
+            self.tree.scrollToItem(fi)
+        elif self._selected_folder_rel in self._dir_items:
+            self._dir_items[self._selected_folder_rel].setSelected(True)
 
         self.tree.blockSignals(False)
-        self._update_summary()
+        self._update_controls()
 
-    def _update_summary(self) -> None:
-        if self._plan is None:
-            self.summary_label.setText("Select a project to preview classification-based organization.")
+    def _update_controls(self) -> None:
+        has_proj = self.project_id is not None and self._struct is not None
+        self.new_folder_btn.setEnabled(has_proj)
+        self.undo_btn.setEnabled(self.can_undo())
+
+        sel = self.tree.selectedItems()
+        sel_kind = sel[0].data(0, NODE_KIND_ROLE) if sel else None
+        sel_rel = sel[0].data(0, NODE_REL_ROLE) if sel else None
+        self.rename_btn.setEnabled(has_proj and sel_kind == "dir" and bool(sel_rel))
+        self.move_btn.setEnabled(has_proj and (sel_kind == "file" or (sel_kind == "dir" and bool(sel_rel))))
+
+        if not has_proj or self._plan is None:
+            self.summary_label.setText("Select a project to inspect and customize its proposed structure.")
             self.preview_plan_btn.setEnabled(False)
             self.apply_btn.setEnabled(False)
             return
-        st = self._plan.stats
-        col_note = f"  •  {len(self._plan.collisions)} filename collision(s)" if self._plan.collisions else ""
-        self.summary_label.setText(
-            f"Proposed: {st.get('important', 0)} Important, {st.get('unimportant', 0)} Unimportant, "
-            f"{st.get('unverified', 0)} Unverified{col_note}"
-        )
+
+        n_files = len(self._struct["files"])
+        n_folders = len(self._struct["folders"])
+        n_conflicts = len(self._struct["conflicts"])
+        parts = [f"{n_files} file(s)", f"{n_folders} proposed folder(s)"]
+        if self._struct["created_folders"]:
+            parts.append(f"{len(self._struct['created_folders'])} new")
+        if self._struct["renamed_folders"]:
+            parts.append(f"{len(self._struct['renamed_folders'])} renamed")
+        if n_conflicts:
+            parts.append(f"{n_conflicts} conflict(s)")
+        self.summary_label.setText("  •  ".join(parts))
         self.preview_plan_btn.setEnabled(True)
-        self.apply_btn.setEnabled(self._active_dest is not None and self._plan.stats.get("total", 0) > 0)
-
-    # -- tree building ---------------------------------------------------
-    def _make_disk_dir_item(self, path: Path, is_root: bool = False) -> QTreeWidgetItem:
-        is_active = self._active_dest is not None and path.resolve() == self._active_dest.resolve()
-        label = f"{path.name or str(path)}  [Target]" if is_active else (path.name or str(path))
-        item = QTreeWidgetItem([label])
-        item.setData(0, NODE_KIND_ROLE, "disk_dir")
-        item.setData(0, NODE_PATH_ROLE, str(path))
-        item.setData(0, NODE_LOADED_ROLE, False)
-        item.setIcon(0, folder_icon(is_active or is_root, "#fbbf24" if is_active else "#60a5fa"))
-        if is_active:
-            f = QFont()
-            f.setBold(True)
-            item.setFont(0, f)
-            item.setForeground(0, QColor("#fbbf24"))
-        item.setToolTip(0, str(path))
-        return item
-
-    def _populate_disk_dir(self, parent_item: QTreeWidgetItem, folder: Path) -> None:
-        if parent_item.data(0, NODE_LOADED_ROLE):
-            return
-        if parent_item.childCount() == 1 and parent_item.child(0).data(0, NODE_KIND_ROLE) == "lazy":
-            parent_item.takeChild(0)
-
-        try:
-            entries = sorted(os.scandir(folder), key=lambda e: (not e.is_dir(follow_symlinks=False), e.name.lower()))
-        except OSError:
-            entries = []
-
-        # If this folder is the active destination, overlay the proposed classification folders first
-        is_active = self._active_dest is not None and folder.resolve() == self._active_dest.resolve()
-        if is_active and self._plan is not None:
-            self._attach_proposed_subfolders(parent_item, self._plan)
-
-        reserved = {"Important", "Unimportant", "Unverified"} if (is_active and self._plan is not None) else set()
-        for entry in entries:
-            if entry.name.startswith("."):
-                continue
-            p = Path(entry.path)
-            if entry.is_dir(follow_symlinks=False):
-                if entry.name in reserved:
-                    # Still show real files already present on disk inside Important/Unimportant/Unverified?
-                    # Already covered by _attach_proposed_subfolders + existing check
-                    continue
-                sub = self._make_disk_dir_item(p)
-                parent_item.addChild(sub)
-                key = str(p)
-                should_open = key in self._expanded_paths or (
-                    self._active_dest is not None and p in self._active_dest.parents
-                )
-                if should_open:
-                    self._populate_disk_dir(sub, p)
-                    sub.setExpanded(True)
-                    sub.setIcon(0, folder_icon(True, "#fbbf24" if self._active_dest == p else "#60a5fa"))
-                else:
-                    try:
-                        has_children = any(not c.name.startswith(".") for c in os.scandir(p))
-                    except OSError:
-                        has_children = False
-                    if has_children:
-                        lazy = QTreeWidgetItem(["Loading..."])
-                        lazy.setData(0, NODE_KIND_ROLE, "lazy")
-                        sub.addChild(lazy)
-            elif entry.is_file(follow_symlinks=False):
-                fi = QTreeWidgetItem([entry.name])
-                fi.setData(0, NODE_KIND_ROLE, "disk_file")
-                fi.setData(0, NODE_PATH_ROLE, str(p))
-                fi.setIcon(0, file_icon(p.suffix.lstrip(".")))
-                fi.setForeground(0, QColor("#9ca3af"))
-                parent_item.addChild(fi)
-
-        parent_item.setData(0, NODE_LOADED_ROLE, True)
-
-    def _attach_proposed_subfolders(self, parent_item: QTreeWidgetItem, plan: ReorganizationPlan) -> None:
-        for cls in ("important", "unimportant", "unverified"):
-            folder_name = cls.capitalize()
-            mappings = [m for m in plan.mappings if m.classification == cls]
-            # Check if this proposed folder already exists on disk inside active_dest
-            existing_count = 0
-            existing_names: set[str] = set()
-            if self._active_dest is not None:
-                disk_sub = self._active_dest / folder_name
-                if disk_sub.is_dir():
-                    try:
-                        existing_names = {e.name for e in os.scandir(disk_sub) if not e.name.startswith(".")}
-                        existing_count = len(existing_names)
-                    except OSError:
-                        pass
-
-            sub_label = f"{folder_name}/  ({len(mappings)} planned)"
-            if existing_count:
-                sub_label = f"{folder_name}/  ({len(mappings)} planned, {existing_count} on disk)"
-            sub = QTreeWidgetItem([sub_label])
-            sub.setData(0, NODE_KIND_ROLE, "proposed_dir")
-            sub.setData(0, NODE_PATH_ROLE, str((self._active_dest / folder_name) if self._active_dest else folder_name))
-            sub.setIcon(0, folder_icon(True, CLS_FOLDER_ACCENTS[folder_name]))
-            parent_item.addChild(sub)
-
-            has_selected = False
-            for m in mappings:
-                on_disk = m.dest_path.name in existing_names
-                tag = " [copied]" if on_disk else (" [collision]" if m.collision else " [planned]")
-                fi = QTreeWidgetItem([f"{m.dest_path.name}{tag}"])
-                fi.setData(0, NODE_KIND_ROLE, "planned_file")
-                fi.setData(0, NODE_FILE_ID_ROLE, m.file_id)
-                fi.setIcon(0, file_icon(m.source_path.suffix.lstrip(".")))
-                fi.setToolTip(0, f"Source: {m.rel_path}\nDestination: {m.dest_path}")
-                if self._selected_file_id == m.file_id:
-                    has_selected = True
-                    font = QFont()
-                    font.setBold(True)
-                    fi.setFont(0, font)
-                    fi.setForeground(0, QColor("#fbbf24"))
-                elif m.collision:
-                    fi.setForeground(0, QColor("#f59e0b"))
-                elif on_disk:
-                    fi.setForeground(0, QColor("#22c55e"))
-                sub.addChild(fi)
-
-            if mappings or has_selected:
-                sub.setExpanded(True)
+        self.apply_btn.setEnabled(n_files > 0)
 
     # -- tree events -----------------------------------------------------
     def _on_item_expanded(self, item: QTreeWidgetItem) -> None:
-        if item.data(0, NODE_KIND_ROLE) != "disk_dir":
-            return
-        p = Path(item.data(0, NODE_PATH_ROLE))
-        self._expanded_paths.add(str(p))
-        is_active = self._active_dest is not None and p.resolve() == self._active_dest.resolve()
-        item.setIcon(0, folder_icon(True, "#fbbf24" if is_active else "#60a5fa"))
-        if not item.data(0, NODE_LOADED_ROLE):
-            self.tree.blockSignals(True)
-            self._populate_disk_dir(item, p)
-            self.tree.blockSignals(False)
+        if item.data(0, NODE_KIND_ROLE) == "dir" and self.project_id is not None:
+            rel = str(item.data(0, NODE_REL_ROLE) or "")
+            self._expanded_by_project.setdefault(self.project_id, {""}).add(rel)
 
     def _on_item_collapsed(self, item: QTreeWidgetItem) -> None:
-        if item.data(0, NODE_KIND_ROLE) != "disk_dir":
-            return
-        p = Path(item.data(0, NODE_PATH_ROLE))
-        self._expanded_paths.discard(str(p))
-        is_active = self._active_dest is not None and p.resolve() == self._active_dest.resolve()
-        item.setIcon(0, folder_icon(False, "#fbbf24" if is_active else "#60a5fa"))
+        if item.data(0, NODE_KIND_ROLE) == "dir" and self.project_id is not None:
+            rel = str(item.data(0, NODE_REL_ROLE) or "")
+            self._expanded_by_project.setdefault(self.project_id, {""}).discard(rel)
 
     def _on_item_clicked(self, item: QTreeWidgetItem, _col: int) -> None:
         kind = item.data(0, NODE_KIND_ROLE)
-        if kind == "disk_dir":
-            chosen = Path(item.data(0, NODE_PATH_ROLE))
-            if chosen.is_dir():
-                self.set_destination(chosen, as_root=False)
-                self.statusMessage.emit(f"Destination set to {chosen}")
-        elif kind == "planned_file":
+        if kind == "dir":
+            self._selected_folder_rel = str(item.data(0, NODE_REL_ROLE) or "")
+        elif kind == "file":
             fid = item.data(0, NODE_FILE_ID_ROLE)
             if fid is not None:
+                self._selected_file_id = int(fid)
+                parent = item.parent()
+                self._selected_folder_rel = str(parent.data(0, NODE_REL_ROLE) or "") if parent else ""
                 self.fileSelected.emit(int(fid))
+        self._update_controls()
 
-    # -- dialogs & actions -----------------------------------------------
-    def choose_destination_dialog(self) -> None:
-        start = str(self._active_dest or self._dest_root or Path.home())
-        chosen = QFileDialog.getExistingDirectory(self, "Select Destination Project Folder", start)
-        if chosen:
-            self.set_destination(chosen, as_root=True)
-            self.statusMessage.emit(f"Destination root set to {chosen}")
+    def _on_item_dropped(self, kind: str, payload: Any, target_folder_rel: str) -> None:
+        if kind == "file":
+            self.move_file_to_folder(int(payload), target_folder_rel)
+        elif kind == "dir":
+            self.move_directory_to_folder(str(payload), target_folder_rel)
 
-    def _parent_for_new_folder(self) -> Path | None:
+    # -- editable proposed-structure actions (purely virtual) ------------
+    def _target_parent_folder(self) -> str:
         items = self.tree.selectedItems()
         if items:
             item = items[0]
             kind = item.data(0, NODE_KIND_ROLE)
-            raw = item.data(0, NODE_PATH_ROLE)
-            if kind == "disk_dir" and raw and Path(raw).is_dir():
-                return Path(raw)
-        if self._active_dest is not None and self._active_dest.is_dir():
-            return self._active_dest
-        if self._dest_root is not None and self._dest_root.is_dir():
-            return self._dest_root
-        return None
+            if kind == "dir":
+                return str(item.data(0, NODE_REL_ROLE) or "")
+            parent = item.parent()
+            if parent is not None and parent.data(0, NODE_KIND_ROLE) == "dir":
+                return str(parent.data(0, NODE_REL_ROLE) or "")
+        return self._selected_folder_rel
 
-    def create_new_folder_dialog(self) -> Path | None:
-        parent = self._parent_for_new_folder()
-        if parent is None:
-            start = str(Path.home())
-            chosen = QFileDialog.getExistingDirectory(self, "Select Parent Directory for New Folder", start)
-            if not chosen:
-                return None
-            parent = Path(chosen).resolve()
-            self.set_destination(parent, as_root=True)
-
+    def create_new_folder_dialog(self) -> str | None:
+        if self.project_id is None:
+            return None
+        parent_rel = self._target_parent_folder()
+        display_parent = f"{self._struct['project_name']}/{parent_rel}" if parent_rel else self._struct["project_name"]
         name, ok = QInputDialog.getText(
             self,
-            "Create New Folder",
-            f"Create folder inside:\n{parent}\n\nNew folder name:",
+            "Create Proposed Folder",
+            f"Create proposed folder inside:\n{display_parent}\n\nNew folder name:",
         )
         if not ok or not name.strip():
             return None
-        return self.create_folder_in(parent, name)
+        return self.create_folder(parent_rel, name)
 
-    def create_folder_in(self, parent: Path, folder_name: str) -> Path | None:
+    def create_folder(self, parent_rel: str, folder_name: str) -> str | None:
+        if self.project_id is None:
+            return None
+        self._push_undo()
         try:
-            created = create_destination_folder(parent, folder_name)
-        except (ValueError, FileExistsError, FileNotFoundError, OSError) as exc:
+            new_rel = self.catalog.create_proposed_folder(self.project_id, parent_rel, folder_name)
+        except (ValueError, FileExistsError) as exc:
+            self._undo_by_project[self.project_id].pop()
             QMessageBox.warning(self, "Cannot create folder", str(exc))
             return None
-        self._expanded_paths.add(str(parent))
-        self.set_destination(created, as_root=(self._dest_root is None))
-        self.statusMessage.emit(f"Created destination folder: {created.name}")
-        return created
+        self._expanded_by_project.setdefault(self.project_id, {""}).add(parent_rel)
+        self._expanded_by_project[self.project_id].add(new_rel)
+        self._selected_folder_rel = new_rel
+        self.refresh_view()
+        self.statusMessage.emit(f"Created proposed folder: {new_rel}/")
+        return new_rel
+
+    def rename_selected_folder_dialog(self) -> str | None:
+        if self.project_id is None:
+            return None
+        items = self.tree.selectedItems()
+        folder_rel = ""
+        if items and items[0].data(0, NODE_KIND_ROLE) == "dir":
+            folder_rel = str(items[0].data(0, NODE_REL_ROLE) or "")
+        if not folder_rel:
+            QMessageBox.information(self, "Select a folder", "Select a subfolder in the proposed structure to rename.")
+            return None
+        current_name = folder_rel.rsplit("/", 1)[-1]
+        new_name, ok = QInputDialog.getText(
+            self,
+            "Rename Proposed Folder",
+            f"Rename proposed folder '{folder_rel}' to:",
+            text=current_name,
+        )
+        if not ok or not new_name.strip():
+            return None
+        return self.rename_folder(folder_rel, new_name)
+
+    def rename_folder(self, folder_rel: str, new_name: str) -> str | None:
+        if self.project_id is None:
+            return None
+        self._push_undo()
+        try:
+            new_rel = self.catalog.rename_proposed_folder(self.project_id, folder_rel, new_name)
+        except (ValueError, FileExistsError, KeyError) as exc:
+            self._undo_by_project[self.project_id].pop()
+            QMessageBox.warning(self, "Cannot rename folder", str(exc))
+            return None
+        self._selected_folder_rel = new_rel
+        self._expanded_by_project.setdefault(self.project_id, {""}).add(new_rel)
+        self.refresh_view()
+        self.statusMessage.emit(f"Renamed proposed folder to {new_rel}/")
+        return new_rel
+
+    def move_selected_dialog(self) -> None:
+        if self.project_id is None or self._struct is None:
+            return
+        items = self.tree.selectedItems()
+        if not items:
+            return
+        item = items[0]
+        kind = item.data(0, NODE_KIND_ROLE)
+        choices = ["(Project Root)"] + [f"{f}/" for f in self._struct["folders"]]
+        chosen, ok = QInputDialog.getItem(self, "Move To Folder", "Choose target proposed folder:", choices, 0, False)
+        if not ok or not chosen:
+            return
+        target_rel = "" if chosen == "(Project Root)" else chosen.rstrip("/")
+        if kind == "file":
+            fid = int(item.data(0, NODE_FILE_ID_ROLE))
+            self.move_file_to_folder(fid, target_rel)
+        elif kind == "dir":
+            src_rel = str(item.data(0, NODE_REL_ROLE) or "")
+            if src_rel:
+                self.move_directory_to_folder(src_rel, target_rel)
+
+    def move_file_to_folder(self, file_id: int, target_folder_rel: str) -> str | None:
+        if self.project_id is None:
+            return None
+        self._push_undo()
+        try:
+            new_path = self.catalog.move_proposed_file(self.project_id, file_id, target_folder_rel)
+        except (ValueError, KeyError) as exc:
+            self._undo_by_project[self.project_id].pop()
+            QMessageBox.warning(self, "Cannot move file", str(exc))
+            return None
+        self._expanded_by_project.setdefault(self.project_id, {""}).add(target_folder_rel)
+        self.refresh_view()
+        self.statusMessage.emit(f"Proposed path updated: {new_path}")
+        return new_path
+
+    def move_directory_to_folder(self, src_folder_rel: str, dest_parent_rel: str) -> str | None:
+        if self.project_id is None:
+            return None
+        self._push_undo()
+        try:
+            new_rel = self.catalog.move_proposed_directory(self.project_id, src_folder_rel, dest_parent_rel)
+        except (ValueError, FileExistsError, KeyError) as exc:
+            self._undo_by_project[self.project_id].pop()
+            QMessageBox.warning(self, "Cannot move folder", str(exc))
+            return None
+        self._selected_folder_rel = new_rel
+        self._expanded_by_project.setdefault(self.project_id, {""}).add(dest_parent_rel)
+        self._expanded_by_project[self.project_id].add(new_rel)
+        self.refresh_view()
+        self.statusMessage.emit(f"Moved proposed folder to {new_rel}/")
+        return new_rel
+
+    def _show_context_menu(self, pos) -> None:
+        if self.project_id is None or self._struct is None:
+            return
+        item = self.tree.itemAt(pos)
+        if item is None:
+            return
+        self.tree.setCurrentItem(item)
+        kind = item.data(0, NODE_KIND_ROLE)
+        menu = QMenu(self)
+        if kind == "dir":
+            rel = str(item.data(0, NODE_REL_ROLE) or "")
+            act_new = menu.addAction(folder_plus_icon(), "New Subfolder...")
+            act_ren = menu.addAction("Rename Folder...") if rel else None
+            act_mov = menu.addAction("Move Folder To...") if rel else None
+            menu.addSeparator()
+            act_exp = menu.addAction("Expand All")
+            act_col = menu.addAction("Collapse All")
+            chosen = menu.exec(self.tree.mapToGlobal(pos))
+            if chosen is act_new:
+                self.create_new_folder_dialog()
+            elif act_ren is not None and chosen is act_ren:
+                self.rename_selected_folder_dialog()
+            elif act_mov is not None and chosen is act_mov:
+                self.move_selected_dialog()
+            elif chosen is act_exp:
+                self.tree.expandAll()
+            elif chosen is act_col:
+                self.tree.collapseAll()
+        elif kind == "file":
+            fid = int(item.data(0, NODE_FILE_ID_ROLE))
+            act_view = menu.addAction("Inspect File")
+            act_mov = menu.addAction("Move File To...")
+            chosen = menu.exec(self.tree.mapToGlobal(pos))
+            if chosen is act_view:
+                self.fileSelected.emit(fid)
+            elif chosen is act_mov:
+                self.move_selected_dialog()
+
+    # -- output folder, preview, and apply confirmation ------------------
+    def choose_destination_dialog(self) -> Path | None:
+        start = str(self._dest_root or Path.home())
+        chosen = QFileDialog.getExistingDirectory(self, "Select Output Folder for Organization", start)
+        if chosen:
+            self.set_destination(chosen)
+            self.statusMessage.emit(f"Output folder set to {chosen}")
+            return Path(chosen).resolve()
+        return None
 
     def show_plan_preview_dialog(self) -> None:
         if self._plan is None:
             return
         dlg = QDialog(self)
         dlg.setWindowTitle(f"Organization Preview: {self._plan.project_name}")
-        dlg.resize(680, 440)
+        dlg.resize(720, 480)
         lay = QVBoxLayout(dlg)
         txt = QPlainTextEdit()
         txt.setReadOnly(True)
@@ -427,24 +605,36 @@ class DestinationPanel(QWidget):
         dlg.exec()
 
     def apply_organization(self) -> dict[str, Any] | None:
-        if self._plan is None or self._active_dest is None:
+        if self.project_id is None:
             return None
-        # Regenerate fresh plan targeting active_dest
-        plan = generate_plan(self.catalog, self.project_id, self._active_dest, dry_run=False)
+        if self._dest_root is None:
+            picked = self.choose_destination_dialog()
+            if picked is None:
+                return None
+
+        plan = generate_plan(self.catalog, self.project_id, self._dest_root, dry_run=False)
+        notes = []
+        if plan.collisions:
+            notes.append(f"Warning: {len(plan.collisions)} conflict(s) will be skipped.")
+        if plan.unresolved_count:
+            notes.append(f"Note: {plan.unresolved_count} file(s) remain Unverified.")
+        extra = ("\n\n" + "\n".join(notes)) if notes else ""
+
         ans = QMessageBox.question(
             self,
-            "Apply Organization?",
-            f"Copy {plan.stats['total']} classified file(s) from '{plan.project_name}' into:\n"
-            f"{self._active_dest}\n"
-            "(Subfolders: Important/, Unimportant/, Unverified/)\n\n"
-            "Original files will remain untouched.",
+            "Confirm Organization",
+            f"Copy {plan.stats['total']} file(s) from '{plan.project_name}' into:\n"
+            f"{self._dest_root}\n"
+            f"({len(plan.created_folders)} new folder(s), {len(plan.renamed_folders)} renamed folder(s)){extra}\n\n"
+            "Original files will remain completely untouched.",
         )
         if ans != QMessageBox.StandardButton.Yes:
             return None
+
         res = apply_plan(plan, confirm=True)
         self.refresh_view()
-        msg = f"Organized files: {res['applied']} copied, {res['skipped']} skipped."
+        msg = f"Applied organization: {res['applied']} file(s) copied, {res['skipped']} skipped."
         self.statusMessage.emit(msg)
         if res.get("errors"):
-            QMessageBox.information(self, "Organization Summary", msg + "\n\n" + "\n".join(res["errors"][:10]))
+            QMessageBox.information(self, "Organization Summary", msg + "\n\n" + "\n".join(res["errors"][:12]))
         return res

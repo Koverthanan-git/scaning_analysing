@@ -12,7 +12,7 @@ and use `python3.12` below.
 ```bash
 python3 -m venv .venv && source .venv/bin/activate
 pip install -e ".[gui,dev]"        # core needs nothing; [gui] adds PySide6; [dev] adds pytest
-pytest                             # 128 tests, ~2 seconds
+pytest                             # 133 tests, ~2.5 seconds
 
 catlog demo ~/catlog-demo          # makes two small fake archives + config
 catlog --db ~/catlog-demo/demo.db --config ~/catlog-demo/archives.toml scan
@@ -74,14 +74,14 @@ src/catlog/
   layout.py              squarified treemap layout (no Qt)
   gui/                   Storage browser, Explorer/Metadata panel, Center previewer, Destination organizer, Treemaps
   cli.py demo.py
-tests/                   128 tests across core, discovery, handlers, classification, reorganization, preview, and GUI
+tests/                   133 tests across core, discovery, handlers, classification, reorganization, preview, and GUI
 ```
 
 ## Database (SQLite, one file)
 
 `archives` (root, project_depth) -> `projects` (path, size, score, coverage, confidence, status, description)
--> `files` (path, size, mtime, format class, bucket_auto, bucket_user, hash, score, classification, review_status, last_updated) ; `reviews` (audit),
-`review_sessions`, `signal_stats` (learning), `meta`. Full definitions with comments are in `schema.sql`.
+-> `files` (path, size, mtime, format class, bucket_auto, bucket_user, hash, score, classification, classified_by_user, review_status, proposed_rel_path, dest_overridden, last_updated) ; `reviews` (audit),
+`proposed_folders`, `review_sessions`, `signal_stats` (learning), `meta`. Full definitions with comments are in `schema.sql`.
 
 ## AI (optional)
 
@@ -101,7 +101,7 @@ Then `catlog describe ID` or the "Describe with AI" button. To let it influence 
 
 ## Tested and not tested
 
-Tested (macOS arm64, Python 3.11.15 `cicat` conda env, PySide6 6.12.1, Qt offscreen): all 128 tests (`pytest -v`, 2.02s), live GUI launch against `~/catlog-demo`, CLI pipeline (`demo`/`scan`/`score`/`enrich`/`discover`/`import`/`review-*`), and legacy SQLite DB auto-migration. Earlier Linux x86_64 validation covered a 60,000-file run (scan 1.3 s, score 1.5 s, database 12 MB). Not tested: a real 500 GB archive, live Ollama or Anthropic calls (request and reply handling are tested with fakes).
+Tested (macOS arm64, Python 3.11.15 `cicat` conda env, PySide6 6.12.1, Qt offscreen): all 133 tests (`pytest -v`, 2.54s), live GUI launch against `~/catlog-demo`, CLI pipeline (`demo`/`scan`/`score`/`enrich`/`discover`/`import`/`review-*`), and legacy SQLite DB auto-migration. Earlier Linux x86_64 validation covered a 60,000-file run (scan 1.3 s, score 1.5 s, database 12 MB). Not tested: a real 500 GB archive, live Ollama or Anthropic calls (request and reply handling are tested with fakes).
 
 ## Known limits
 

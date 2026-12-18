@@ -8,8 +8,8 @@ from typing import Any
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QKeyEvent
 from PySide6.QtWidgets import (
-    QApplication, QLabel, QLineEdit, QMainWindow, QPlainTextEdit, QSplitter,
-    QTabWidget, QVBoxLayout, QWidget,
+    QApplication, QLabel, QLineEdit, QMainWindow, QMessageBox, QPlainTextEdit,
+    QSplitter, QTabWidget, QVBoxLayout, QWidget,
 )
 
 from ..catalog import Catalog
@@ -74,7 +74,7 @@ class MainWindow(QMainWindow):
         map_split.setSizes([320, 260])
 
         self.right_tabs = QTabWidget()
-        self.right_tabs.addTab(self.destination, "Destination")
+        self.right_tabs.addTab(self.destination, "Proposed Structure")
         self.right_tabs.addTab(map_split, "Disk Map")
         self.right_tabs.setMinimumWidth(300)
 
@@ -245,12 +245,40 @@ class MainWindow(QMainWindow):
 
     # -- classification & implicit sequential advancement ----------------
     def _classify_and_advance(self, file_id: int, classification: str) -> None:
-        self.catalog.set_file_classification(file_id, classification, review_status="viewed")
+        cur = self.catalog.get_file_classification(file_id)
+        reset_override = False
+        if cur.get("dest_overridden") and cur.get("classification") != classification:
+            target_dir = f"{classification.capitalize()}/{cur['name']}"
+            box = QMessageBox(self)
+            box.setWindowTitle("Destination Manually Customized")
+            box.setText(
+                f"'{cur['name']}' currently has a custom proposed destination:\n"
+                f"  {cur['proposed_path']}\n\n"
+                f"Move it to '{target_dir}' for the '{classification.title()}' classification, "
+                "or keep the custom proposed destination?"
+            )
+            btn_move = box.addButton(f"Move to {classification.capitalize()}/", QMessageBox.ButtonRole.AcceptRole)
+            btn_keep = box.addButton("Keep Custom Folder", QMessageBox.ButtonRole.RejectRole)
+            btn_cancel = box.addButton(QMessageBox.StandardButton.Cancel)
+            box.exec()
+            clicked = box.clickedButton()
+            if clicked is btn_cancel:
+                return
+            reset_override = clicked is btn_move
+            if reset_override:
+                self.destination._push_undo()
+
+        updated = self.catalog.set_file_classification(
+            file_id, classification, review_status="viewed", reset_override=reset_override
+        )
         pos = self._pos_of_file(file_id)
         if pos >= 0:
             self._sorted_files[pos]["classification"] = classification
             self._sorted_files[pos]["review_status"] = "viewed"
+            self._sorted_files[pos]["proposed_rel_path"] = updated["proposed_path"]
+            self._sorted_files[pos]["dest_overridden"] = updated["dest_overridden"]
         self.explorer.update_file_state(file_id, classification, "viewed")
+        self.destination.refresh_view()
         self._advance_after_review(pos)
 
     def _mark_viewed_and_advance(self, file_id: int) -> None:

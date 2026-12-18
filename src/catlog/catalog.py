@@ -4,8 +4,9 @@ from __future__ import annotations
 import json
 import mimetypes
 import os
+from collections import Counter
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Mapping
 
 from . import preview as preview_mod
 from . import review as review_mod
@@ -17,6 +18,26 @@ from .learning import adjusted_weights
 from .rules import Rules
 from .scanner import _scan_project, probe, scan_archive
 from .scorer import effective_bucket, score_project
+
+
+def effective_proposed_path(row: Mapping[str, Any]) -> str:
+    """Single source of truth for a file's proposed relative destination path."""
+    if row["dest_overridden"] and row["proposed_rel_path"]:
+        return row["proposed_rel_path"]
+    if row["classified_by_user"]:
+        cls = row["classification"] or "unverified"
+        return f"{cls.capitalize()}/{row['name']}"
+    return row["rel_path"]
+
+
+def validate_folder_name(name: str) -> str:
+    """Validate a single folder name (no separators, traversal, or empty names)."""
+    cleaned = name.strip()
+    if not cleaned or cleaned in (".", ".."):
+        raise ValueError("Folder name cannot be empty, '.', or '..'.")
+    if any(sep in cleaned for sep in ("/", "\\", "\x00", ":")):
+        raise ValueError("Folder name cannot contain path separators or ':' characters.")
+    return cleaned
 
 
 class Catalog:
@@ -111,6 +132,7 @@ class Catalog:
             raise KeyError(f"unknown file id {file_id}")
         d = dict(row)
         d["bucket"] = effective_bucket(d)
+        d["proposed_path"] = effective_proposed_path(d)
         d["breakdown"] = json.loads(d["breakdown"]) if d["breakdown"] else None
         d["abs_path"] = str(self.db.file_abs_path(file_id))
         return d
@@ -121,28 +143,37 @@ class Catalog:
     REVIEW_STATUSES = ("not_viewed", "currently_viewing", "viewed")
 
     def set_file_classification(
-        self, file_id: int, classification: str, review_status: str | None = None
-    ) -> None:
-        """Persist a file's classification and optional review status with a timestamp."""
+        self,
+        file_id: int,
+        classification: str,
+        review_status: str | None = None,
+        *,
+        reset_override: bool = False,
+    ) -> dict[str, Any]:
+        """Persist a file's classification and update its proposed destination unless manually overridden."""
         if classification not in self.CLASSIFICATIONS:
             raise ValueError(f"bad classification: {classification}")
         if review_status is not None and review_status not in self.REVIEW_STATUSES:
             raise ValueError(f"bad review status: {review_status}")
-        row = self.db.one("SELECT id FROM files WHERE id = ?", (file_id,))
+        row = self.db.one(
+            "SELECT id, name, dest_overridden, proposed_rel_path, review_status FROM files WHERE id = ?",
+            (file_id,),
+        )
         if row is None:
             raise KeyError(f"unknown file id {file_id}")
         now = utcnow()
-        if review_status is not None:
-            self.db.execute(
-                "UPDATE files SET classification = ?, review_status = ?, last_updated = ? WHERE id = ?",
-                (classification, review_status, now, file_id),
-            )
-        else:
-            self.db.execute(
-                "UPDATE files SET classification = ?, last_updated = ? WHERE id = ?",
-                (classification, now, file_id),
-            )
+        keep_override = bool(row["dest_overridden"]) and not reset_override
+        new_proposed = row["proposed_rel_path"] if keep_override else f"{classification.capitalize()}/{row['name']}"
+        new_overridden = 1 if keep_override else 0
+        next_review = review_status if review_status is not None else row["review_status"]
+
+        self.db.execute(
+            "UPDATE files SET classification = ?, classified_by_user = 1, review_status = ?, "
+            "proposed_rel_path = ?, dest_overridden = ?, last_updated = ? WHERE id = ?",
+            (classification, next_review, new_proposed, new_overridden, now, file_id),
+        )
         self.db.commit()
+        return self.get_file_classification(file_id)
 
     def set_file_review_status(self, file_id: int, review_status: str) -> None:
         """Update only the review status (Not Viewed / Currently Viewing / Viewed)."""
@@ -158,14 +189,300 @@ class Catalog:
         self.db.commit()
 
     def get_file_classification(self, file_id: int) -> dict[str, Any]:
-        """Return classification, review status, and last-updated timestamp for a file."""
+        """Return classification, review status, proposed path, override state, and timestamp."""
         row = self.db.one(
-            "SELECT classification, review_status, last_updated FROM files WHERE id = ?",
+            "SELECT name, rel_path, classification, classified_by_user, review_status, "
+            "proposed_rel_path, dest_overridden, last_updated FROM files WHERE id = ?",
             (file_id,),
         )
         if row is None:
             raise KeyError(f"unknown file id {file_id}")
-        return dict(row)
+        d = dict(row)
+        d["proposed_path"] = effective_proposed_path(d)
+        return d
+
+    # -- proposed destination structure (virtual until confirmed) --------
+
+    def get_proposed_structure(self, project_id: int) -> dict[str, Any]:
+        """Return the editable proposed folder hierarchy and file mappings for ``project_id``."""
+        proj = self.project(project_id)
+        rows = self.db.query("SELECT * FROM files WHERE project_id = ?", (project_id,))
+        folder_rows = self.db.query(
+            "SELECT rel_path, origin_rel, created_at FROM proposed_folders WHERE project_id = ? ORDER BY rel_path",
+            (project_id,),
+        )
+
+        orig_dirs: set[str] = set()
+        files: list[dict[str, Any]] = []
+        path_counts: Counter[str] = Counter()
+        for r in rows:
+            d = dict(r)
+            if "/" in d["rel_path"]:
+                parts = d["rel_path"].split("/")[:-1]
+                acc = ""
+                for part in parts:
+                    acc = f"{acc}/{part}" if acc else part
+                    orig_dirs.add(acc)
+            p_path = effective_proposed_path(d)
+            d["proposed_path"] = p_path
+            d["proposed_dir"] = p_path.rsplit("/", 1)[0] if "/" in p_path else ""
+            d["proposed_name"] = p_path.rsplit("/", 1)[-1]
+            path_counts[p_path] += 1
+            files.append(d)
+
+        conflicts = {p for p, c in path_counts.items() if c > 1}
+        for f in files:
+            f["conflict"] = f["proposed_path"] in conflicts
+        files.sort(key=lambda f: (f["proposed_path"].lower(), f["id"]))
+
+        folders_set: set[str] = set()
+        explicit_folders: dict[str, dict[str, Any]] = {}
+        renamed_folders: list[tuple[str, str]] = []
+        created_folders: list[str] = []
+
+        for fr in folder_rows:
+            rp = fr["rel_path"].strip("/")
+            if not rp:
+                continue
+            explicit_folders[rp] = dict(fr)
+            acc = ""
+            for part in rp.split("/"):
+                acc = f"{acc}/{part}" if acc else part
+                folders_set.add(acc)
+            if fr["origin_rel"] and fr["origin_rel"] != rp:
+                renamed_folders.append((fr["origin_rel"], rp))
+            elif fr["origin_rel"] is None and rp not in orig_dirs:
+                created_folders.append(rp)
+
+        for f in files:
+            pdir = f["proposed_dir"]
+            if pdir:
+                acc = ""
+                for part in pdir.split("/"):
+                    acc = f"{acc}/{part}" if acc else part
+                    folders_set.add(acc)
+
+        return {
+            "project_id": project_id,
+            "project_name": proj["name"],
+            "folders": sorted(folders_set, key=lambda s: s.lower()),
+            "explicit_folders": explicit_folders,
+            "created_folders": sorted(set(created_folders), key=lambda s: s.lower()),
+            "renamed_folders": sorted(set(renamed_folders)),
+            "files": files,
+            "conflicts": sorted(conflicts),
+        }
+
+    def create_proposed_folder(self, project_id: int, parent_rel: str, folder_name: str) -> str:
+        """Create a virtual proposed folder (does not touch the filesystem)."""
+        self.project(project_id)
+        name = validate_folder_name(folder_name)
+        parent = parent_rel.strip("/")
+        new_rel = f"{parent}/{name}" if parent else name
+        struct = self.get_proposed_structure(project_id)
+        if any(f.lower() == new_rel.lower() for f in struct["folders"]):
+            raise FileExistsError(f"Proposed folder '{new_rel}' already exists.")
+        now = utcnow()
+        if parent:
+            acc = ""
+            for part in parent.split("/"):
+                acc = f"{acc}/{part}" if acc else part
+                self.db.execute(
+                    "INSERT OR IGNORE INTO proposed_folders(project_id, rel_path, origin_rel, created_at) VALUES(?,?,?,?)",
+                    (project_id, acc, acc if acc in self._original_dirs(project_id) else None, now),
+                )
+        self.db.execute(
+            "INSERT INTO proposed_folders(project_id, rel_path, origin_rel, created_at) VALUES(?,?,NULL,?)",
+            (project_id, new_rel, now),
+        )
+        self.db.commit()
+        return new_rel
+
+    def _original_dirs(self, project_id: int) -> set[str]:
+        dirs: set[str] = set()
+        for r in self.db.query("SELECT rel_path FROM files WHERE project_id = ?", (project_id,)):
+            if "/" in r["rel_path"]:
+                acc = ""
+                for part in r["rel_path"].split("/")[:-1]:
+                    acc = f"{acc}/{part}" if acc else part
+                    dirs.add(acc)
+        return dirs
+
+    def _ensure_proposed_folder_record(self, project_id: int, rel_dir: str, origin_map: dict[str, str] | None = None) -> None:
+        rel_dir = rel_dir.strip("/")
+        if not rel_dir:
+            return
+        now = utcnow()
+        orig_dirs = self._original_dirs(project_id)
+        acc = ""
+        for part in rel_dir.split("/"):
+            acc = f"{acc}/{part}" if acc else part
+            origin = (origin_map or {}).get(acc, acc if acc in orig_dirs else None)
+            self.db.execute(
+                "INSERT OR IGNORE INTO proposed_folders(project_id, rel_path, origin_rel, created_at) VALUES(?,?,?,?)",
+                (project_id, acc, origin, now),
+            )
+
+    def rename_proposed_folder(self, project_id: int, folder_rel: str, new_name: str) -> str:
+        """Rename a virtual proposed folder and update all nested folders and file destinations."""
+        src = folder_rel.strip("/")
+        if not src:
+            raise ValueError("Cannot rename the project root folder.")
+        name = validate_folder_name(new_name)
+        parent = src.rsplit("/", 1)[0] if "/" in src else ""
+        new_rel = f"{parent}/{name}" if parent else name
+        if new_rel == src:
+            return src
+        struct = self.get_proposed_structure(project_id)
+        if src not in struct["folders"]:
+            raise KeyError(f"unknown proposed folder: {src}")
+        if any(f.lower() == new_rel.lower() for f in struct["folders"]):
+            raise FileExistsError(f"Proposed folder '{new_rel}' already exists.")
+
+        self._relocate_folder_prefix(project_id, src, new_rel, struct)
+        return new_rel
+
+    def move_proposed_directory(self, project_id: int, src_folder_rel: str, dest_parent_rel: str) -> str:
+        """Move an entire virtual proposed directory (and its contents) under ``dest_parent_rel``."""
+        src = src_folder_rel.strip("/")
+        dest_parent = dest_parent_rel.strip("/")
+        if not src:
+            raise ValueError("Cannot move the project root folder.")
+        if dest_parent == src or dest_parent.startswith(f"{src}/"):
+            raise ValueError("Cannot move a folder into itself or one of its subfolders.")
+        base = src.rsplit("/", 1)[-1]
+        new_rel = f"{dest_parent}/{base}" if dest_parent else base
+        if new_rel == src:
+            return src
+        struct = self.get_proposed_structure(project_id)
+        if src not in struct["folders"]:
+            raise KeyError(f"unknown proposed folder: {src}")
+        if any(f.lower() == new_rel.lower() for f in struct["folders"]):
+            raise FileExistsError(f"Target folder '{new_rel}' already exists.")
+
+        if dest_parent:
+            self._ensure_proposed_folder_record(project_id, dest_parent)
+        self._relocate_folder_prefix(project_id, src, new_rel, struct)
+        return new_rel
+
+    def _relocate_folder_prefix(self, project_id: int, src: str, dst: str, struct: dict[str, Any]) -> None:
+        now = utcnow()
+        orig_dirs = self._original_dirs(project_id)
+        explicit = struct["explicit_folders"]
+        # Ensure all affected folders (src and its subfolders) have tracked records so origin_rel survives
+        affected_folders = [f for f in struct["folders"] if f == src or f.startswith(f"{src}/")]
+        new_records: list[tuple[str, str | None, str]] = []
+        for frel in affected_folders:
+            suffix = frel[len(src):]
+            updated = dst + suffix
+            prev = explicit.get(frel)
+            if prev is not None:
+                origin = prev["origin_rel"]
+                created_at = prev["created_at"]
+            else:
+                origin = frel if frel in orig_dirs else (frel if frel in ("Important", "Unimportant", "Unverified") else None)
+                created_at = now
+            new_records.append((updated, origin, created_at))
+
+        self.db.execute(
+            "DELETE FROM proposed_folders WHERE project_id = ? AND (rel_path = ? OR rel_path LIKE ?)",
+            (project_id, src, f"{src}/%"),
+        )
+        for updated, origin, created_at in new_records:
+            self.db.execute(
+                "INSERT OR REPLACE INTO proposed_folders(project_id, rel_path, origin_rel, created_at) VALUES(?,?,?,?)",
+                (project_id, updated, origin, created_at),
+            )
+
+        for f in struct["files"]:
+            pp = f["proposed_path"]
+            if pp.startswith(f"{src}/"):
+                updated_pp = dst + pp[len(src):]
+                self.db.execute(
+                    "UPDATE files SET proposed_rel_path = ?, dest_overridden = 1, last_updated = ? WHERE id = ?",
+                    (updated_pp, now, f["id"]),
+                )
+        self.db.commit()
+
+    def move_proposed_file(self, project_id: int, file_id: int, target_folder_rel: str) -> str:
+        """Move a single file into ``target_folder_rel`` inside the proposed structure without changing classification."""
+        row = self.db.one(
+            "SELECT id, project_id, name FROM files WHERE id = ? AND project_id = ?",
+            (file_id, project_id),
+        )
+        if row is None:
+            raise KeyError(f"file {file_id} is not in project {project_id}")
+        target = target_folder_rel.strip("/")
+        if target:
+            self._ensure_proposed_folder_record(project_id, target)
+        new_rel = f"{target}/{row['name']}" if target else row["name"]
+        self.db.execute(
+            "UPDATE files SET proposed_rel_path = ?, dest_overridden = 1, last_updated = ? WHERE id = ?",
+            (new_rel, utcnow(), file_id),
+        )
+        self.db.commit()
+        return new_rel
+
+    def snapshot_proposed_state(self, project_id: int) -> dict[str, Any]:
+        """Capture proposed paths, overrides, and virtual folders for undo/reset."""
+        f_rows = [
+            dict(r)
+            for r in self.db.query(
+                "SELECT id, classification, classified_by_user, proposed_rel_path, dest_overridden, last_updated "
+                "FROM files WHERE project_id = ?",
+                (project_id,),
+            )
+        ]
+        d_rows = [
+            dict(r)
+            for r in self.db.query(
+                "SELECT rel_path, origin_rel, created_at FROM proposed_folders WHERE project_id = ?",
+                (project_id,),
+            )
+        ]
+        return {"project_id": project_id, "files": f_rows, "folders": d_rows}
+
+    def restore_proposed_state(self, project_id: int, snapshot: dict[str, Any]) -> None:
+        """Restore a previously captured proposed structure snapshot."""
+        if snapshot.get("project_id") != project_id:
+            raise ValueError("Snapshot project_id mismatch.")
+        self.db.execute("DELETE FROM proposed_folders WHERE project_id = ?", (project_id,))
+        for d in snapshot["folders"]:
+            self.db.execute(
+                "INSERT INTO proposed_folders(project_id, rel_path, origin_rel, created_at) VALUES(?,?,?,?)",
+                (project_id, d["rel_path"], d["origin_rel"], d["created_at"]),
+            )
+        for f in snapshot["files"]:
+            self.db.execute(
+                "UPDATE files SET classification = ?, classified_by_user = ?, proposed_rel_path = ?, "
+                "dest_overridden = ?, last_updated = ? WHERE id = ?",
+                (
+                    f["classification"],
+                    f["classified_by_user"],
+                    f["proposed_rel_path"],
+                    f["dest_overridden"],
+                    f["last_updated"],
+                    f["id"],
+                ),
+            )
+        self.db.commit()
+
+    def set_destination_root(self, project_id: int, dest_root: str | None) -> None:
+        """Persist the selected organization destination folder for a project's session."""
+        proj = self.project(project_id)
+        self.get_or_create_review_session(project_id, proj.get("rel_path", ""))
+        self.db.execute(
+            "UPDATE review_sessions SET destination_root = ?, updated_at = ? WHERE project_id = ?",
+            (dest_root, utcnow(), project_id),
+        )
+        self.db.commit()
+
+    def get_destination_root(self, project_id: int) -> str | None:
+        row = self.db.one(
+            "SELECT destination_root FROM review_sessions WHERE project_id = ?",
+            (project_id,),
+        )
+        return row["destination_root"] if row is not None else None
 
     def get_project_files_sorted(
         self, project_id: int, sort_order: str = "ascending"

@@ -125,15 +125,16 @@ Main 3-Pane Splitter:
 │     • Implicit sequential navigation: ◀ Prev, Mark Viewed & Next ▶
 │     • Stacked inline viewer + Open in App / Quick Look / Show in Finder
 └── Right: QTabWidget
-      ├── Tab 1 (default): DestinationPanel (gui/destination_panel.py)
-      │     • Choose Folder + New Folder (folder-plus icon with safe nested creation)
-      │     • Lazy directory tree showing active destination + proposed Important / Unimportant / Unverified folders
-      │     • Preview Plan (dry run) & Organize (Copy Files) confirmation
+      ├── Tab 1 (default): Proposed Structure (gui/destination_panel.py)
+      │     • Output Folder picker + virtual New Folder (folder-plus), Rename Folder, Move To, Undo
+      │     • Editable tree (`ProposedTreeWidget`) with drag-and-drop for files and folders
+      │     • Starts with original project hierarchy; classified files map to Important/Unimportant/Unverified unless overridden
+      │     • Preview Plan (dry run) & Apply Organization (non-destructive copy on confirmation)
       └── Tab 2: Disk Map (gui/treemap_widget.py)
             • Project & Archive squarified treemaps linked to Explorer & Center Preview
 ```
 
-### 2. Core Behavioral Flow (`v0.3.0`)
+### 2. Core Behavioral Flow (`v0.3.0` / `v0.3.1`)
 
 1. **Storage Browsing & Project Discovery (`discovery.py`, `catalog.py`)**
    - `list_mounted_volumes()` enumerates local and external mounted disks with capacity/free space.
@@ -142,11 +143,11 @@ Main 3-Pane Splitter:
 2. **Implicit Deterministic Sequential Review (`catalog.py`, `db.py`)**
    - Selecting a project generates an ascending sorted list (`get_project_files_sorted`, ordered by lowercase `rel_path`, `id`), resumes from `review_sessions` at the first unviewed file, and previews it automatically.
    - Manually clicking a file in the Explorer tree or `Disk Map` loads its preview and metadata **without** marking it `viewed`.
-   - Classifying a file (`Important`, `Unimportant`, `Unverified`) or clicking **Mark Viewed & Next** persists `classification`, `review_status = 'viewed'`, and `last_updated`, updates the Explorer and Destination panels immediately, and advances automatically to the next unviewed file.
-   - `Database._migrate()` cleanly adds `classification`, `review_status`, `last_updated`, indexes, and `review_sessions` when opening pre-migration `.db` files.
-3. **Non-Destructive Destination Organization (`reorganization.py`, `gui/destination_panel.py`)**
-   - Selecting a folder (or creating one via the `folder-plus` dialog using `create_destination_folder()`) sets the active destination target for the session.
-   - `generate_plan()` maps every file into `Important/`, `Unimportant/`, or `Unverified/` under the active destination in real time as classifications change.
-   - No files are copied or moved on classification changes; only confirming **Organize (Copy Files)** runs `apply_plan(plan, confirm=True)`, preserving all originals and skipping existing destination files or unresolved collisions.
+   - Classifying a file (`Important`, `Unimportant`, `Unverified`) or clicking **Mark Viewed & Next** persists `classification`, `classified_by_user = 1`, `review_status = 'viewed'`, and `last_updated`, refreshes the Explorer (even under active classification filters) and Proposed Structure panels immediately, and advances automatically to the next unviewed file.
+   - `Database._migrate()` cleanly adds `classification`, `classified_by_user`, `review_status`, `proposed_rel_path`, `dest_overridden`, `last_updated`, `destination_root`, indexes, and `proposed_folders` / `review_sessions` when opening pre-migration `.db` files.
+3. **Editable Virtual Proposed Structure & Safe Organization (`reorganization.py`, `gui/destination_panel.py`)**
+   - **Initial State:** On scan, `classified_by_user = 0` and `dest_overridden = 0`, so the Proposed Structure preserves the original detected directory hierarchy rather than forcing files into classification folders immediately.
+   - **Classification Mapping & Manual Overrides:** Explicitly classifying a file maps it to `Important/<name>`, `Unimportant/<name>`, or `Unverified/<name>` via `effective_proposed_path()`. Manual edits in the right panel (creating virtual nested folders in `proposed_folders`, renaming folders, dragging/moving files or directories) set `dest_overridden = 1` without altering `classification`, and are reversible via multi-step **Undo** snapshots. Reclassifying a manually overridden file prompts the user rather than silently overwriting the custom destination.
+   - **Preview & Confirmed Apply:** `generate_plan()` builds a complete `ReorganizationPlan` showing original -> proposed destination paths, created folders, renamed/moved folders, filename conflicts, and unresolved `unverified` counts. Nothing is created or copied on disk until the user confirms **Apply Organization**, which runs `apply_plan(plan, confirm=True)` using `shutil.copy2` and skips existing destination files or unresolved conflicts.
 
 
