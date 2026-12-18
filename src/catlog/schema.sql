@@ -52,6 +52,9 @@ CREATE TABLE IF NOT EXISTS files (
   coverage    REAL,
   confidence  TEXT,
   breakdown   TEXT,
+  classification TEXT NOT NULL DEFAULT 'unverified',  -- important|unimportant|unverified
+  review_status  TEXT NOT NULL DEFAULT 'not_viewed',   -- not_viewed|currently_viewing|viewed
+  last_updated   TEXT,                               -- ISO timestamp of last classification/review change
   UNIQUE (project_id, rel_path)
 );
 CREATE INDEX IF NOT EXISTS idx_files_project ON files(project_id);
@@ -71,3 +74,15 @@ CREATE TABLE IF NOT EXISTS signal_stats (   -- learning: how often each signal a
   fired  INTEGER NOT NULL DEFAULT 0,
   agreed INTEGER NOT NULL DEFAULT 0
 );
+
+CREATE TABLE IF NOT EXISTS review_sessions (   -- persistent review session per project
+  id           INTEGER PRIMARY KEY,
+  project_id   INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  root_path    TEXT NOT NULL,
+  sort_order   TEXT NOT NULL DEFAULT 'ascending',
+  current_position INTEGER NOT NULL DEFAULT 0,
+  created_at   TEXT NOT NULL,
+  updated_at   TEXT NOT NULL,
+  UNIQUE (project_id)
+);
+

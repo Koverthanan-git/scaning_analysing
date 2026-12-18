@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 BUCKETS = ("outputs", "resources", "docs", "ignored")
+BUCKET_TITLES = {"outputs": "Outputs", "resources": "Resources", "docs": "Docs", "ignored": "Ignored"}
 STATUSES = ("unverified", "verified", "rejected")
 BANDS = ("low", "medium", "high")          # confidence bands, ordered weakest to strongest
 FILE_SIGNALS = ("keywords", "format", "completeness", "uniqueness", "recency", "size")

@@ -94,22 +94,24 @@ class TreemapWidget(QWidget):
 
     def paintEvent(self, event) -> None:       # noqa: N802
         p = QPainter(self)
-        p.fillRect(self.rect(), self.palette().window())
-        opt = QTextOption(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
-        opt.setWrapMode(Qt.WrapMode.NoWrap)
-        fm = p.fontMetrics()
-        for rect, item in self._rects:
-            p.fillRect(rect, score_color(item["score"], item.get("status", "unverified")))
-            is_active = item["key"] in (self._hovered_key, self._selected_key)
-            if is_active:
-                pen = QPen(QColor(255, 255, 255, 230), 2.0)
-            else:
-                pen = QPen(QColor(40, 40, 40))
-            pen.setStyle(Qt.PenStyle.DashLine if item.get("confidence") == "low" else Qt.PenStyle.SolidLine)
-            p.setPen(pen)
-            p.drawRect(rect.adjusted(0.5, 0.5, -0.5, -0.5))
-            if rect.width() > 60 and rect.height() > 18:
-                p.setPen(QColor(20, 20, 20))
-                text = fm.elidedText(item["label"], Qt.TextElideMode.ElideRight, int(rect.width()) - 8)
-                p.drawText(rect.adjusted(4, 2, -4, -2), text, opt)
-        p.end()
+        try:
+            p.fillRect(self.rect(), self.palette().window())
+            opt = QTextOption(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
+            opt.setWrapMode(QTextOption.WrapMode.NoWrap)
+            fm = p.fontMetrics()
+            for rect, item in self._rects:
+                p.fillRect(rect, score_color(item["score"], item.get("status", "unverified")))
+                is_active = item["key"] in (self._hovered_key, self._selected_key)
+                if is_active:
+                    pen = QPen(QColor(255, 255, 255, 230), 2.0)
+                else:
+                    pen = QPen(QColor(40, 40, 40))
+                pen.setStyle(Qt.PenStyle.DashLine if item.get("confidence") == "low" else Qt.PenStyle.SolidLine)
+                p.setPen(pen)
+                p.drawRect(rect.adjusted(0.5, 0.5, -0.5, -0.5))
+                if rect.width() > 60 and rect.height() > 18:
+                    p.setPen(QColor(20, 20, 20))
+                    text = fm.elidedText(item["label"], Qt.TextElideMode.ElideRight, int(rect.width()) - 8)
+                    p.drawText(rect.adjusted(4, 2, -4, -2), text, opt)
+        finally:
+            p.end()

@@ -16,8 +16,9 @@ from PySide6.QtWidgets import (
     QVBoxLayout, QWidget,
 )
 
+from .. import preview as preview_mod
 from ..catalog import Catalog
-from ..models import BUCKETS
+from ..models import BUCKET_TITLES
 
 try:
     from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
@@ -38,8 +39,6 @@ try:
     HAS_SVG = True
 except ImportError:
     HAS_SVG = False
-
-BUCKET_TITLES = {"outputs": "Outputs", "resources": "Resources", "docs": "Docs", "ignored": "Ignored"}
 
 
 def _fmt_size(n: int) -> str:
@@ -103,9 +102,12 @@ class ScaledImageLabel(QLabel):
 
 
 class FilePreviewWidget(QWidget):
-    """Center workspace widget: shows file metadata, inline preview/extract, bucket moves, and app launcher."""
+    """Center workspace widget: shows file metadata, inline preview/extract, classification controls, and app launcher."""
 
     bucketMoveRequested = Signal(int, str)
+    classificationRequested = Signal(int, str)
+    markViewedRequested = Signal(int)
+    previousFileRequested = Signal()
     statusMessage = Signal(str)
 
     def __init__(self, catalog: Catalog, parent: QWidget | None = None):
@@ -114,6 +116,7 @@ class FilePreviewWidget(QWidget):
         self._current_file_id: int | None = None
         self._current_info: dict[str, Any] | None = None
         self._temp_dir = tempfile.TemporaryDirectory(prefix="catlog_preview_")
+        self._thumb_cache: dict[tuple[int, int, int], Path | None] = {}
         self._media_player = None
         self._audio_output = None
         self._pdf_doc = None
@@ -122,7 +125,7 @@ class FilePreviewWidget(QWidget):
 
     def cleanup(self) -> None:
         self._stop_media()
-        if self._pdf_doc is not None:
+        if HAS_PDF and self._pdf_doc is not None:
             self._pdf_doc.close()
         self._temp_dir.cleanup()
 
@@ -143,8 +146,17 @@ class FilePreviewWidget(QWidget):
         h_lay.setContentsMargins(10, 8, 10, 8)
         h_lay.setSpacing(4)
 
+        title_row = QHBoxLayout()
         self.title_label = QLabel("<b>Select a project or file to inspect</b>")
         self.title_label.setWordWrap(True)
+        self.review_badge = QLabel("")
+        self.review_badge.setVisible(False)
+        self.cls_badge = QLabel("")
+        self.cls_badge.setVisible(False)
+        title_row.addWidget(self.title_label, 1)
+        title_row.addWidget(self.cls_badge)
+        title_row.addWidget(self.review_badge)
+
         self.meta_label = QLabel("")
         self.meta_label.setWordWrap(True)
         self.meta_label.setStyleSheet("color: #9ca3af; font-size: 12px;")
@@ -152,23 +164,42 @@ class FilePreviewWidget(QWidget):
         self.reason_label.setWordWrap(True)
         self.reason_label.setStyleSheet("font-size: 12px;")
 
-        move_row = QHBoxLayout()
-        move_row.setSpacing(6)
-        move_row.addWidget(QLabel("Bucket:"))
-        self.bucket_btns: dict[str, QPushButton] = {}
-        for b in BUCKETS:
-            btn = QPushButton(BUCKET_TITLES[b])
+        cls_row = QHBoxLayout()
+        cls_row.setSpacing(6)
+        cls_row.addWidget(QLabel("Classify:"))
+        self.btn_important = QPushButton("✓ Important (1)")
+        self.btn_unimportant = QPushButton("✕ Unimportant (2)")
+        self.btn_unverified = QPushButton("? Unverified (3)")
+        self.classification_btns = {
+            "important": self.btn_important,
+            "unimportant": self.btn_unimportant,
+            "unverified": self.btn_unverified,
+        }
+        for cls_name, btn in self.classification_btns.items():
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
             btn.setEnabled(False)
-            btn.clicked.connect(lambda _=False, bucket=b: self._emit_move(bucket))
-            self.bucket_btns[b] = btn
-            move_row.addWidget(btn)
-        move_row.addStretch(1)
+            btn.clicked.connect(lambda _=False, c=cls_name: self._emit_classify(c))
+            cls_row.addWidget(btn)
 
-        h_lay.addWidget(self.title_label)
+        cls_row.addStretch(1)
+        self.prev_file_btn = QPushButton("◀ Prev")
+        self.prev_file_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.prev_file_btn.setEnabled(False)
+        self.prev_file_btn.setToolTip("Go to previous file in deterministic ascending order")
+        self.prev_file_btn.clicked.connect(self.previousFileRequested.emit)
+
+        self.next_viewed_btn = QPushButton("Mark Viewed && Next ▶")
+        self.next_viewed_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.next_viewed_btn.setEnabled(False)
+        self.next_viewed_btn.setToolTip("Mark current file as viewed and advance automatically")
+        self.next_viewed_btn.clicked.connect(self._emit_mark_viewed)
+        cls_row.addWidget(self.prev_file_btn)
+        cls_row.addWidget(self.next_viewed_btn)
+
+        h_lay.addLayout(title_row)
         h_lay.addWidget(self.meta_label)
         h_lay.addWidget(self.reason_label)
-        h_lay.addLayout(move_row)
+        h_lay.addLayout(cls_row)
         root.addWidget(header)
 
         # Safety banner for executables / missing files
@@ -355,18 +386,47 @@ class FilePreviewWidget(QWidget):
         self._current_file_id = None
         self._current_info = None
         self.title_label.setText("<b>No file selected</b>")
+        self.review_badge.setVisible(False)
+        self.cls_badge.setVisible(False)
         self.meta_label.setText("")
         self.reason_label.setText("")
         self.safety_banner.setVisible(False)
-        for btn in self.bucket_btns.values():
+        for btn in self.classification_btns.values():
             btn.setEnabled(False)
+            btn.setStyleSheet("")
+        self.prev_file_btn.setEnabled(False)
+        self.next_viewed_btn.setEnabled(False)
         for btn in (self.open_btn, self.quicklook_btn, self.reveal_btn):
             btn.setEnabled(False)
         self.app_status_label.setText("")
         self.message_label.setText(message)
         self.stack.setCurrentIndex(self.pages["message"])
 
-    def show_file(self, file_id: int) -> None:
+    def _style_status_badges(self, classification: str, review_status: str) -> None:
+        cls_bg = {"important": "#15803d", "unimportant": "#991b1b", "unverified": "#4b5563"}.get(classification, "#4b5563")
+        self.cls_badge.setText(classification.upper())
+        self.cls_badge.setStyleSheet(
+            f"background-color: {cls_bg}; color: white; border-radius: 3px; font-size: 11px; font-weight: 600; padding: 2px 7px;"
+        )
+        self.cls_badge.setVisible(True)
+
+        rev_bg = {"not_viewed": "#374151", "currently_viewing": "#b45309", "viewed": "#1d4ed8"}.get(review_status, "#374151")
+        self.review_badge.setText(review_status.replace("_", " ").upper())
+        self.review_badge.setStyleSheet(
+            f"background-color: {rev_bg}; color: white; border-radius: 3px; font-size: 11px; font-weight: 600; padding: 2px 7px;"
+        )
+        self.review_badge.setVisible(True)
+
+        active_styles = {
+            "important": "QPushButton { background-color: #15803d; color: white; font-weight: 600; padding: 4px 10px; border-radius: 4px; }",
+            "unimportant": "QPushButton { background-color: #991b1b; color: white; font-weight: 600; padding: 4px 10px; border-radius: 4px; }",
+            "unverified": "QPushButton { background-color: #4b5563; color: white; font-weight: 600; padding: 4px 10px; border-radius: 4px; }",
+        }
+        for c, btn in self.classification_btns.items():
+            btn.setEnabled(True)
+            btn.setStyleSheet(active_styles[c] if c == classification else "QPushButton { padding: 4px 10px; }")
+
+    def show_file(self, file_id: int, can_go_prev: bool = False) -> None:
         self._stop_media()
         info = self.catalog.preview_file(file_id)
         self._current_file_id = file_id
@@ -384,19 +444,48 @@ class FilePreviewWidget(QWidget):
             f"Score: {score_str} ({f.get('confidence') or '-'})  •  Bucket: {BUCKET_TITLES.get(f['bucket'], f['bucket'])}"
         )
 
-        # Score breakdown reasons
         bd = f.get("breakdown") or {}
         comps = bd.get("components") or []
         if comps:
             chips = "  •  ".join(f"{c['id']} {c['value']:.2f} ({c['why']})" for c in comps[:4])
             self.reason_label.setText(f"Signals: {chips}")
         else:
-            self.reason_label.setText("Signals: breakdown stored for top 10 files per project.")
+            self.reason_label.setText("")
 
-        for b, btn in self.bucket_btns.items():
-            btn.setEnabled(b != f["bucket"])
+        classification = f.get("classification", "unverified")
+        review_status = f.get("review_status", "not_viewed")
+        self._style_status_badges(classification, review_status)
+        self.prev_file_btn.setEnabled(can_go_prev)
+        self.next_viewed_btn.setEnabled(True)
 
         # Safety banner + launcher buttons
+        self._update_launcher_controls(info)
+        self._render_content(info)
+
+    def show_standalone_file(self, path: str | Path) -> None:
+        """Preview an uncataloged local file or archive directly from the Storage Browser."""
+        self._stop_media()
+        p = Path(path).expanduser().resolve()
+        info = preview_mod.inspect_file_preview(p)
+        app = preview_mod.find_default_app(p)
+        info["default_app"] = {"name": app.name, "path": app.path} if app else None
+        self._current_file_id = None
+        self._current_info = info
+
+        mtime_str = "-"
+        if info.get("mtime"):
+            mtime_str = datetime.fromtimestamp(info["mtime"]).strftime("%Y-%m-%d %H:%M")
+        self.title_label.setText(f"<b>{p.name}</b> &nbsp; <span style='color: #9ca3af;'>{p}</span>")
+        self.meta_label.setText(f"Size: {_fmt_size(info.get('size', 0))}  •  Modified: {mtime_str}  •  Standalone Preview")
+        self.reason_label.setText("Browse a directory and click 'Discover & Scan' to classify and organize project files.")
+        self.review_badge.setVisible(False)
+        self.cls_badge.setVisible(False)
+        for btn in self.classification_btns.values():
+            btn.setEnabled(False)
+            btn.setStyleSheet("")
+        self.prev_file_btn.setEnabled(False)
+        self.next_viewed_btn.setEnabled(False)
+
         self._update_launcher_controls(info)
         self._render_content(info)
 
@@ -435,6 +524,16 @@ class FilePreviewWidget(QWidget):
             else:
                 self.app_status_label.setText(f".{ext} requires manual inspection.")
 
+    def _thumbnail_for_current(self, info: dict[str, Any]) -> Path | None:
+        if os.environ.get("QT_QPA_PLATFORM") == "offscreen" or not info.get("path"):
+            return None
+        if self._current_file_id is not None:
+            key = (self._current_file_id, int(info.get("size", 0)), int(info.get("mtime", 0) or 0))
+            if key not in self._thumb_cache:
+                self._thumb_cache[key] = self.catalog.file_thumbnail(self._current_file_id, Path(self._temp_dir.name))
+            return self._thumb_cache[key]
+        return preview_mod.generate_thumbnail(Path(info["path"]), Path(self._temp_dir.name))
+
     def _render_content(self, info: dict[str, Any]) -> None:
         kind = info["kind"]
         path = Path(info["path"])
@@ -459,7 +558,7 @@ class FilePreviewWidget(QWidget):
                 return
 
         if kind == "heic":
-            thumb = self.catalog.file_thumbnail(self._current_file_id, Path(self._temp_dir.name))
+            thumb = self._thumbnail_for_current(info)
             if thumb and self.image_view.set_image_path(thumb):
                 self.stack.setCurrentIndex(self.pages["image"])
                 return
@@ -486,7 +585,7 @@ class FilePreviewWidget(QWidget):
             return
 
         # Fallback: try thumbnail (PDF fallback, PSD, AI, Blender, etc.) before binary card
-        thumb = self.catalog.file_thumbnail(self._current_file_id, Path(self._temp_dir.name))
+        thumb = self._thumbnail_for_current(info)
         if thumb and self.image_view.set_image_path(thumb):
             self.stack.setCurrentIndex(self.pages["image"])
             return
@@ -518,7 +617,7 @@ class FilePreviewWidget(QWidget):
             return
 
         # Headless or no QtMultimedia: show thumbnail frame if available
-        thumb = self.catalog.file_thumbnail(self._current_file_id, Path(self._temp_dir.name))
+        thumb = self._thumbnail_for_current(info)
         if thumb and self.media_fallback.set_image_path(thumb):
             self.media_fallback.setVisible(True)
         else:
@@ -663,7 +762,7 @@ class FilePreviewWidget(QWidget):
         if self.video_widget is not None:
             self.video_widget.setVisible(False)
         self.media_fallback.setVisible(True)
-        thumb = self.catalog.file_thumbnail(self._current_file_id, Path(self._temp_dir.name))
+        thumb = self._thumbnail_for_current(self._current_info or {})
         if not (thumb and self.media_fallback.set_image_path(thumb)):
             self.media_fallback.setText(
                 f"In-app playback unavailable ({err_str or 'unsupported codec'}).\n"
@@ -685,7 +784,7 @@ class FilePreviewWidget(QWidget):
 
     def _on_archive_entry_select(self) -> None:
         sel = self._selected_archive_entry()
-        if sel is None or self._current_file_id is None or self._current_info is None:
+        if sel is None or self._current_info is None:
             self.extract_open_btn.setEnabled(False)
             return
         name, is_dir = sel
@@ -693,7 +792,10 @@ class FilePreviewWidget(QWidget):
         self.extract_open_btn.setEnabled(can_extract and not is_dir)
         if is_dir or self._current_info.get("kind") == "dmg":
             return
-        res = self.catalog.preview_archive_member(self._current_file_id, name)
+        if self._current_file_id is not None:
+            res = self.catalog.preview_archive_member(self._current_file_id, name)
+        else:
+            res = preview_mod.read_archive_member(Path(self._current_info["path"]), name)
         if res.get("kind") == "text":
             self.archive_member_preview.setPlainText(res.get("text", ""))
         elif res.get("kind") == "image_bytes":
@@ -704,9 +806,12 @@ class FilePreviewWidget(QWidget):
             self.archive_member_preview.setPlainText(res.get("error", ""))
 
     def _inspect_dmg(self) -> None:
-        if self._current_file_id is None:
+        if self._current_info is None:
             return
-        res = self.catalog.inspect_dmg(self._current_file_id)
+        if self._current_file_id is not None:
+            res = self.catalog.inspect_dmg(self._current_file_id)
+        else:
+            res = preview_mod.inspect_dmg_contents(Path(self._current_info["path"]))
         if res.get("kind") == "dmg_contents":
             self.archive_summary.setText(
                 f"DMG Volume '{res.get('volume_name')}' — {res.get('total_entries', 0)} top-level items (mounted read-only & unmounted safely)"
@@ -717,14 +822,18 @@ class FilePreviewWidget(QWidget):
 
     def _extract_and_open_entry(self) -> None:
         sel = self._selected_archive_entry()
-        if sel is None or self._current_file_id is None:
+        if sel is None or self._current_info is None:
             return
         member_name, is_dir = sel
         if is_dir:
             return
         try:
-            dest_root = Path(self._temp_dir.name) / f"extract_{self._current_file_id}"
-            extracted = self.catalog.extract_archive_member(self._current_file_id, member_name, dest_root)
+            tag = f"extract_{self._current_file_id}" if self._current_file_id is not None else "extract_standalone"
+            dest_root = Path(self._temp_dir.name) / tag
+            if self._current_file_id is not None:
+                extracted = self.catalog.extract_archive_member(self._current_file_id, member_name, dest_root)
+            else:
+                extracted = preview_mod.extract_archive_member(Path(self._current_info["path"]), member_name, dest_root)
             ok, msg = self.catalog.open_path_in_app(extracted, allow_executable=False)
             if not ok:
                 self.catalog.reveal_path(extracted)
@@ -735,6 +844,14 @@ class FilePreviewWidget(QWidget):
             QMessageBox.warning(self, "Extract failed", str(exc))
 
     # -- external actions ------------------------------------------------
+    def _emit_classify(self, classification: str) -> None:
+        if self._current_file_id is not None:
+            self.classificationRequested.emit(self._current_file_id, classification)
+
+    def _emit_mark_viewed(self) -> None:
+        if self._current_file_id is not None:
+            self.markViewedRequested.emit(self._current_file_id)
+
     def _emit_move(self, bucket: str) -> None:
         if self._current_file_id is not None:
             self.bucketMoveRequested.emit(self._current_file_id, bucket)

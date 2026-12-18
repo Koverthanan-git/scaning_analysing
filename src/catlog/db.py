@@ -26,10 +26,32 @@ class Database:
         self.conn.row_factory = sqlite3.Row
         self.conn.execute("PRAGMA foreign_keys = ON")
         self.conn.executescript(SCHEMA_PATH.read_text())
+        self._migrate()
         self.conn.execute(
             "INSERT OR IGNORE INTO meta(key, value) VALUES('schema_version', ?)", (SCHEMA_VERSION,)
         )
         self.conn.commit()
+
+    def _table_columns(self, table: str) -> set[str]:
+        rows = self.query(f"PRAGMA table_info({table})")
+        return {r["name"] for r in rows}
+
+    def _migrate(self) -> None:
+        """Add new columns to existing tables for databases created before the classification/review upgrade."""
+        file_cols = self._table_columns("files")
+        if "classification" not in file_cols:
+            self.execute(
+                "ALTER TABLE files ADD COLUMN classification TEXT NOT NULL DEFAULT 'unverified'"
+            )
+        if "review_status" not in file_cols:
+            self.execute(
+                "ALTER TABLE files ADD COLUMN review_status TEXT NOT NULL DEFAULT 'not_viewed'"
+            )
+        if "last_updated" not in file_cols:
+            self.execute("ALTER TABLE files ADD COLUMN last_updated TEXT")
+        self.execute("CREATE INDEX IF NOT EXISTS idx_files_classification ON files(classification)")
+        self.execute("CREATE INDEX IF NOT EXISTS idx_files_review_status ON files(review_status)")
+
 
     # -- basic helpers -------------------------------------------------
     def execute(self, sql: str, params: Iterable[Any] = ()) -> sqlite3.Cursor:

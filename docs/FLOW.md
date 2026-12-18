@@ -1,6 +1,6 @@
 # catlog Architecture & Flow History
 
-This document tracks the **Old (Baseline) Flow** before the 3-pane preview & native-app launcher redesign, and will be updated with the **New Flow** once the redesign is complete.
+This document tracks the architecture and flow evolution of `catlog`, from the original baseline (`v0.1.0`), through the 3-pane preview workspace (`v0.2.0`), to the current Explorer-based file review and destination organization workspace (`v0.3.0`).
 
 ---
 
@@ -99,4 +99,54 @@ All inspection flows run **read-only** through `Catalog` so original archive fil
    - **OS Handler Detection** (`find_default_app`): queries macOS LaunchServices (`LSCopyDefaultApplicationURLForURL` via `ctypes`) or Linux `xdg-mime` to check whether a desktop app is registered for the file and labels the button dynamically (e.g. `Open in QuickTime Player` or `No app installed`).
    - **Executable Safety Guard**: installers and binaries (`.dmg`, `.exe`, `.msi`, `.app`, `.pkg`, `.sh`, `.jar`, `.apk`, `.ipa`) are never launched automatically; `open_in_app` blocks them unless explicitly confirmed via a warning prompt and suggests `Show in Finder` or read-only inspection.
    - **Quick Look & Reveal**: macOS `Quick Look` (`Space` / `qlmanage -p`) and `Show in Finder` / `Show in Folder` provide non-destructive inspection at any time.
+
+---
+
+## Explorer-Based File Review & Organization Flow (v0.3.0)
+
+Building on `preview.py` and the core scanning/scoring engine, `v0.3.0` upgrades the desktop GUI and supporting modules (`discovery.py`, `handlers.py`, `reorganization.py`, `db.py`, `catalog.py`, `cli.py`) into a native Explorer-style file review and project organization workspace—removing explicit batch and sequence controls in favor of implicit deterministic progression.
+
+### 1. Workspace Layout (`gui/main_window.py`)
+
+```text
+Top: StorageBrowserBar (gui/storage_browser.py)
+  [Browse]  [File / Archive...]  [Storage: Mounted Volumes]  [Selected Path]  [Discover & Scan]
+  [Project Selector]  [Live Review Progress]
+
+Main 3-Pane Splitter:
+├── Left: ExplorerPanel (gui/explorer_panel.py)
+│     • Lazy-loaded hierarchical tree (Project -> Folders -> Files)
+│     • Search filenames, filter by extension, filter by classification
+│     • File-type icons, classification badges (I / U / ?), review indicators (● / ✓)
+│     • Bottom: MetadataPanel (File timestamps/MIME/status or Directory aggregate stats)
+├── Center: FilePreviewWidget (gui/preview_widget.py)
+│     • File title, classification & review status badges, score signal summary
+│     • Classification actions: Important (1), Unimportant (2), Unverified (3)
+│     • Implicit sequential navigation: ◀ Prev, Mark Viewed & Next ▶
+│     • Stacked inline viewer + Open in App / Quick Look / Show in Finder
+└── Right: QTabWidget
+      ├── Tab 1 (default): DestinationPanel (gui/destination_panel.py)
+      │     • Choose Folder + New Folder (folder-plus icon with safe nested creation)
+      │     • Lazy directory tree showing active destination + proposed Important / Unimportant / Unverified folders
+      │     • Preview Plan (dry run) & Organize (Copy Files) confirmation
+      └── Tab 2: Disk Map (gui/treemap_widget.py)
+            • Project & Archive squarified treemaps linked to Explorer & Center Preview
+```
+
+### 2. Core Behavioral Flow (`v0.3.0`)
+
+1. **Storage Browsing & Project Discovery (`discovery.py`, `catalog.py`)**
+   - `list_mounted_volumes()` enumerates local and external mounted disks with capacity/free space.
+   - `discover_projects()` scores candidate roots via manifests (`package.json`, `pyproject.toml`, `*.csproj`, `*.sln`, `*.prproj`, etc.), source ratios, `.git`, config files, docs, and depth; `ProjectDiscoveryDialog` displays the nested hierarchy for automatic or manual root selection, and `Catalog.import_directory()` indexes/scores chosen roots without requiring `archives.toml`.
+   - `discover_archive()` and `FilePreviewWidget.show_standalone_file()` support browsing individual files or archives directly.
+2. **Implicit Deterministic Sequential Review (`catalog.py`, `db.py`)**
+   - Selecting a project generates an ascending sorted list (`get_project_files_sorted`, ordered by lowercase `rel_path`, `id`), resumes from `review_sessions` at the first unviewed file, and previews it automatically.
+   - Manually clicking a file in the Explorer tree or `Disk Map` loads its preview and metadata **without** marking it `viewed`.
+   - Classifying a file (`Important`, `Unimportant`, `Unverified`) or clicking **Mark Viewed & Next** persists `classification`, `review_status = 'viewed'`, and `last_updated`, updates the Explorer and Destination panels immediately, and advances automatically to the next unviewed file.
+   - `Database._migrate()` cleanly adds `classification`, `review_status`, `last_updated`, indexes, and `review_sessions` when opening pre-migration `.db` files.
+3. **Non-Destructive Destination Organization (`reorganization.py`, `gui/destination_panel.py`)**
+   - Selecting a folder (or creating one via the `folder-plus` dialog using `create_destination_folder()`) sets the active destination target for the session.
+   - `generate_plan()` maps every file into `Important/`, `Unimportant/`, or `Unverified/` under the active destination in real time as classifications change.
+   - No files are copied or moved on classification changes; only confirming **Organize (Copy Files)** runs `apply_plan(plan, confirm=True)`, preserving all originals and skipping existing destination files or unresolved collisions.
+
 

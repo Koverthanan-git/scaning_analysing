@@ -12,7 +12,7 @@ and use `python3.12` below.
 ```bash
 python3 -m venv .venv && source .venv/bin/activate
 pip install -e ".[gui,dev]"        # core needs nothing; [gui] adds PySide6; [dev] adds pytest
-pytest                             # 72 tests, about a second
+pytest                             # 128 tests, ~2 seconds
 
 catlog demo ~/catlog-demo          # makes two small fake archives + config
 catlog --db ~/catlog-demo/demo.db --config ~/catlog-demo/archives.toml scan
@@ -29,7 +29,7 @@ catlog --db ~/catlog-demo/demo.db --config ~/catlog-demo/archives.toml gui
 3. `catlog scan` then `catlog score` then `catlog enrich` then `catlog gui`.
 4. Review in batches. Whatever you do not check stays **unverified** and is counted per archive.
 
-Other commands: `batch`, `progress`, `verify ID`, `reject ID`, `describe ID` (AI, see below).
+Other commands: `discover`, `import`, `batch`, `progress`, `review-next`, `review-classify`, `review-viewed`, `review-progress`, `verify ID`, `reject ID`, `describe ID` (AI, see below).
 
 ## The flow and where it lives
 
@@ -40,7 +40,7 @@ Other commands: `batch`, `progress`, `verify ID`, `reject ID`, `describe ID` (AI
 | 3 Score | Pure math over six signals, unknown signals dropped, confidence from coverage | `scoring.py`, `scorer.py` |
 | 4 Fill gaps | Hash only files whose size collides; inspect content & preview metadata on demand; optional AI | `enrich.py`, `preview.py`, `ai.py` |
 | 5 Rank | Highest score first, unscored last; keep-newest-copy rule | `ranking.py` |
-| 6 Review | 3-pane workspace: review queue, center live preview/app launcher, drag-or-click buckets, maps | `review.py`, `gui/` |
+| 6 Review | Explorer tree + metadata inspector, center live preview/classification with implicit auto-advance, destination organization & treemaps | `review.py`, `reorganization.py`, `gui/` |
 | 7 Status | unverified / verified / rejected, audit trail, progress per archive | `review.py` |
 | 8 Learn | Signals that agree with your decisions gain weight | `learning.py` |
 | 9 Catalog | One record per project in a fixed structure (SQLite) | `schema.sql`, `catalog.py` |
@@ -59,7 +59,7 @@ Project confidence is the lower of the project coverage band and the best file's
 Confidence says how much evidence there is, not whether the project matters. The review order therefore also
 puts scores close to a band edge (50 or 75) first.
 
-See [docs/FLOW.md](docs/FLOW.md) for the detailed comparison between the baseline v0.1.0 flow and the redesigned v0.2.0 3-pane preview & app-launcher flow.
+See [docs/FLOW.md](docs/FLOW.md) for the detailed architecture and flow history across `v0.1.0`, `v0.2.0`, and the `v0.3.0` Explorer workspace.
 
 ## Folder structure
 
@@ -69,19 +69,19 @@ src/catlog/
   schema.sql             database schema (portable SQL)
   default_rules.toml     the rule book: formats, keywords, weights, thresholds
   models.py config.py db.py
-  scanner.py rules.py scoring.py scorer.py enrich.py preview.py ranking.py review.py learning.py ai.py
+  scanner.py discovery.py rules.py scoring.py scorer.py enrich.py preview.py handlers.py ranking.py review.py reorganization.py learning.py ai.py
   catalog.py             facade used by CLI and GUI
   layout.py              squarified treemap layout (no Qt)
-  gui/                   3-pane Qt review window, center file previewer, treemap widget
+  gui/                   Storage browser, Explorer/Metadata panel, Center previewer, Destination organizer, Treemaps
   cli.py demo.py
-tests/                   core, preview, and GUI tests, including a synthetic archive pair
+tests/                   128 tests across core, discovery, handlers, classification, reorganization, preview, and GUI
 ```
 
 ## Database (SQLite, one file)
 
 `archives` (root, project_depth) -> `projects` (path, size, score, coverage, confidence, status, description)
--> `files` (path, size, mtime, format class, bucket_auto, bucket_user, hash, score) ; `reviews` (audit),
-`signal_stats` (learning), `meta`. Full definitions with comments are in `schema.sql`.
+-> `files` (path, size, mtime, format class, bucket_auto, bucket_user, hash, score, classification, review_status, last_updated) ; `reviews` (audit),
+`review_sessions`, `signal_stats` (learning), `meta`. Full definitions with comments are in `schema.sql`.
 
 ## AI (optional)
 
@@ -101,9 +101,7 @@ Then `catlog describe ID` or the "Describe with AI" button. To let it influence 
 
 ## Tested and not tested
 
-Tested (Linux x86_64, Python 3.12, PySide6 6.12, Qt offscreen): all 72 tests; a clean-venv install; a 60,000-file run
-(scan 1.3 s, score 1.5 s, database 12 MB). Not tested: macOS on the M2 Air, a real 500 GB archive, a real mouse
-drag in the window (the move logic is tested), live Ollama or Anthropic calls (request and reply handling are tested with fakes).
+Tested (macOS arm64, Python 3.11.15 `cicat` conda env, PySide6 6.12.1, Qt offscreen): all 128 tests (`pytest -v`, 2.02s), live GUI launch against `~/catlog-demo`, CLI pipeline (`demo`/`scan`/`score`/`enrich`/`discover`/`import`/`review-*`), and legacy SQLite DB auto-migration. Earlier Linux x86_64 validation covered a 60,000-file run (scan 1.3 s, score 1.5 s, database 12 MB). Not tested: a real 500 GB archive, live Ollama or Anthropic calls (request and reply handling are tested with fakes).
 
 ## Known limits
 

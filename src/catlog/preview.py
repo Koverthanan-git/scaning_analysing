@@ -484,7 +484,13 @@ def generate_thumbnail(path: Path, out_dir: Path, size: int = 720) -> Path | Non
     return None
 
 
-def _macos_default_app(path: Path) -> AppInfo | None:
+_MACOS_LS: tuple[Any, Any] | None = None
+
+
+def _get_macos_ls() -> tuple[Any, Any] | None:
+    global _MACOS_LS
+    if _MACOS_LS is not None:
+        return _MACOS_LS
     try:
         cf_lib = ctypes.util.find_library("CoreFoundation")
         cs_lib = ctypes.util.find_library("CoreServices")
@@ -497,10 +503,20 @@ def _macos_default_app(path: Path) -> AppInfo | None:
         cf.CFURLGetFileSystemRepresentation.argtypes = [ctypes.c_void_p, ctypes.c_bool, ctypes.c_char_p, ctypes.c_long]
         cf.CFURLGetFileSystemRepresentation.restype = ctypes.c_bool
         cf.CFRelease.argtypes = [ctypes.c_void_p]
+        cf.CFRelease.restype = None
         cs.LSCopyDefaultApplicationURLForURL.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.POINTER(ctypes.c_void_p)]
         cs.LSCopyDefaultApplicationURLForURL.restype = ctypes.c_void_p
+        _MACOS_LS = (cf, cs)
+        return _MACOS_LS
     except OSError:
         return None
+
+
+def _macos_default_app(path: Path) -> AppInfo | None:
+    libs = _get_macos_ls()
+    if libs is None:
+        return None
+    cf, cs = libs
 
     encoded = str(path).encode("utf-8")
     url = cf.CFURLCreateFromFileSystemRepresentation(None, encoded, len(encoded), False)
